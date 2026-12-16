@@ -43,6 +43,8 @@ pub struct AppSettings {
     pub hot_drop_enabled: bool,
     #[serde(default)]
     pub hot_drop_dir: String,
+    #[serde(default = "default_true")]
+    pub onboarding_completed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -393,6 +395,7 @@ impl AppState {
             organize_by_date: false,
             hot_drop_enabled: false,
             hot_drop_dir: default_hot_drop,
+            onboarding_completed: false,
         }
     }
 
@@ -626,6 +629,28 @@ mod tests {
 
         // Third poll does not double-dispatch the same file
         assert!(tracker.poll_ready_files(&dir).is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_settings_marks_new_install_for_onboarding_and_preserves_legacy() {
+        let platform = native_platform();
+        let dir = std::env::temp_dir().join(format!("ljruidrop_settings_test_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let fresh = AppState::load_settings(&platform, &dir);
+        assert!(!fresh.onboarding_completed);
+
+        let legacy_json = r#"{
+            "download_dir": "C:\\Downloads",
+            "auto_accept": true,
+            "auto_start": false,
+            "context_menu_enabled": false
+        }"#;
+        fs::write(AppState::settings_path(&dir), legacy_json).unwrap();
+        let legacy = AppState::load_settings(&platform, &dir);
+        assert!(legacy.onboarding_completed);
 
         let _ = fs::remove_dir_all(&dir);
     }

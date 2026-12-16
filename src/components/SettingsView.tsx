@@ -33,6 +33,7 @@ interface Props {
   githubUpdate: GithubUpdateInfo | null;
   checkingGithubUpdate: boolean;
   downloadingGithubUpdate: boolean;
+  applyingUpdate: boolean;
   githubDownloadProgress: GithubUpdateProgress | null;
   onCheckGithubUpdate: () => Promise<void>;
   onDownloadGithubUpdate: () => Promise<void>;
@@ -72,6 +73,7 @@ export function SettingsView({
   githubUpdate,
   checkingGithubUpdate,
   downloadingGithubUpdate,
+  applyingUpdate,
   githubDownloadProgress,
   onCheckGithubUpdate,
   onDownloadGithubUpdate,
@@ -302,7 +304,7 @@ export function SettingsView({
           </div>
           <button
             type="button"
-            disabled={checkingGithubUpdate || downloadingGithubUpdate}
+            disabled={checkingGithubUpdate || downloadingGithubUpdate || applyingUpdate}
             onClick={onCheckGithubUpdate}
             className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-cyan-500/35 bg-cyan-500/12 px-4 py-2 text-xs font-semibold text-cyan-200 transition hover:bg-cyan-500/22 disabled:opacity-50"
           >
@@ -341,32 +343,39 @@ export function SettingsView({
                 {githubUpdate.has_update && githubUpdate.download_url && (
                   <button
                     type="button"
-                    disabled={downloadingGithubUpdate}
+                    disabled={downloadingGithubUpdate || applyingUpdate}
                     onClick={onDownloadGithubUpdate}
                     className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-gradient-to-r from-[#00D4FF] to-[#2563EB] px-3 py-1.5 text-[11px] font-semibold text-slate-950 transition hover:brightness-110 disabled:opacity-50"
                   >
                     <CloudDownload className="h-3.5 w-3.5" />
-                    {downloadingGithubUpdate
-                      ? "Đang tải & xác thực..."
-                      : `Tải & Cập nhật v${githubUpdate.latest_version}`}
+                    {applyingUpdate
+                      ? "Đang cài đặt & khởi động lại..."
+                      : downloadingGithubUpdate
+                        ? "Đang tải & xác thực..."
+                        : `Tải & Cập nhật v${githubUpdate.latest_version}`}
                   </button>
                 )}
               </div>
             </div>
 
-            {downloadingGithubUpdate && githubDownloadProgress && (
+            {(downloadingGithubUpdate || applyingUpdate) && githubDownloadProgress && (
               <div className="mt-2.5">
                 <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
                   <div
                     className="h-full rounded-full bg-gradient-to-r from-[#00D4FF] to-[#2563EB] transition-all"
-                    style={{ width: `${Math.min(100, githubDownloadProgress.percent)}%` }}
+                    style={{
+                      width: `${applyingUpdate ? 100 : Math.min(100, githubDownloadProgress.percent)}%`,
+                    }}
                   />
                 </div>
                 <p className="mt-1 font-mono text-[10px] text-cyan-300 tabular-nums">
-                  {formatBytes(githubDownloadProgress.downloaded)}
-                  {githubDownloadProgress.total > 0
-                    ? ` / ${formatBytes(githubDownloadProgress.total)} (${githubDownloadProgress.percent.toFixed(0)}%)`
-                    : ""}
+                  {applyingUpdate
+                    ? "100% • Đã xác thực SHA-256 — đang cài đặt & khởi động lại..."
+                    : `${formatBytes(githubDownloadProgress.downloaded)}${
+                        githubDownloadProgress.total > 0
+                          ? ` / ${formatBytes(githubDownloadProgress.total)} (${githubDownloadProgress.percent.toFixed(0)}%)`
+                          : ""
+                      }`}
                 </p>
               </div>
             )}

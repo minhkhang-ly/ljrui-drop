@@ -127,6 +127,7 @@ export interface AppSettings {
   organize_by_date: boolean;
   hot_drop_enabled: boolean;
   hot_drop_dir: string;
+  onboarding_completed: boolean;
 }
 
 export interface ClipboardNotice {

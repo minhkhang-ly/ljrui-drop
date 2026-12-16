@@ -102,6 +102,20 @@ fn build_http_client(current_version: &str) -> Result<reqwest::Client, String> {
         .map_err(|e| format!("Không thể khởi tạo HTTP client: {}", e))
 }
 
+fn select_update_exe_asset(assets: &[GithubAsset]) -> Option<&GithubAsset> {
+    assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("ljruidrop.exe"))
+        .or_else(|| {
+            assets.iter().find(|a| {
+                let lower = a.name.to_ascii_lowercase();
+                lower.ends_with(".exe")
+                    && !lower.contains("setup")
+                    && !lower.contains("installer")
+            })
+        })
+}
+
 pub async fn check_latest_release(current_version: &str) -> Result<GithubUpdateInfo, String> {
     let client = build_http_client(current_version)?;
     let resp = client
@@ -143,17 +157,8 @@ pub async fn check_latest_release(current_version: &str) -> Result<GithubUpdateI
         .to_string();
     let has_update = is_newer_version(current_version, &latest_version);
 
-    // Prefer exact ljruidrop.exe asset, fallback to any .exe asset
-    let exe_asset = release
-        .assets
-        .iter()
-        .find(|a| a.name.eq_ignore_ascii_case("ljruidrop.exe"))
-        .or_else(|| {
-            release
-                .assets
-                .iter()
-                .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
-        });
+    // Prefer exact ljruidrop.exe asset, fallback to non-installer .exe asset
+    let exe_asset = select_update_exe_asset(&release.assets);
 
     let sha_asset = release.assets.iter().find(|a| {
         let lower = a.name.to_ascii_lowercase();
@@ -346,5 +351,32 @@ mod tests {
         assert!(!is_allowed_github_download_url(
             "https://evil.example.com/ljruidrop.exe"
         ));
+    }
+
+    #[test]
+    fn select_update_exe_skips_setup_and_installer() {
+        let setup_only = vec![GithubAsset {
+            name: "LjruiDrop_1.4.1_x64-setup.exe".into(),
+            size: 100,
+            browser_download_url: "https://github.com/a/b/setup.exe".into(),
+        }];
+        assert!(select_update_exe_asset(&setup_only).is_none());
+
+        let mixed = vec![
+            GithubAsset {
+                name: "LjruiDrop-Installer.exe".into(),
+                size: 100,
+                browser_download_url: "https://github.com/a/b/installer.exe".into(),
+            },
+            GithubAsset {
+                name: "ljruidrop.exe".into(),
+                size: 200,
+                browser_download_url: "https://github.com/a/b/ljruidrop.exe".into(),
+            },
+        ];
+        assert_eq!(
+            select_update_exe_asset(&mixed).map(|a| a.name.as_str()),
+            Some("ljruidrop.exe")
+        );
     }
 }

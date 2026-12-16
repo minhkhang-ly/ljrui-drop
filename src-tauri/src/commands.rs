@@ -653,14 +653,12 @@ pub async fn download_github_update(
     )
     .await?;
 
-    let payload = AppUpdateReadyPayload {
+    Ok(AppUpdateReadyPayload {
         peer_name: "GitHub Releases".to_string(),
         version,
         staged_path,
         sha256,
-    };
-    let _ = app.emit("ljruidrop://app-update-ready", payload.clone());
-    Ok(payload)
+    })
 }
 
 #[tauri::command]
@@ -712,14 +710,63 @@ pub async fn apply_staged_update(
 
     #[cfg(target_os = "windows")]
     {
-        let staged_s = staged.display().to_string();
-        let current_s = current_exe.display().to_string();
-        let cmd_line = format!(
-            "ping 127.0.0.1 -n 2 >nul & move /Y \"{}\" \"{}\" & start \"\" \"{}\"",
-            staged_s, current_s, current_s
+        let pid = std::process::id();
+        let script_path = std::env::temp_dir().join(format!("ljruidrop-updater-{}.ps1", pid));
+        let staged_sq = staged.display().to_string().replace('\'', "''");
+        let current_sq = current_exe.display().to_string().replace('\'', "''");
+
+        let script = format!(
+            concat!(
+                "$TargetPid = {pid}\r\n",
+                "$Staged = '{staged}'\r\n",
+                "$Current = '{current}'\r\n",
+                "Wait-Process -Id $TargetPid -Timeout 15 -ErrorAction SilentlyContinue\r\n",
+                "for ($i = 0; $i -lt 30; $i++) {{\r\n",
+                "  try {{\r\n",
+                "    Copy-Item -LiteralPath $Staged -Destination $Current -Force -ErrorAction Stop\r\n",
+                "    Remove-Item -LiteralPath $Staged -Force -ErrorAction SilentlyContinue\r\n",
+                "    break\r\n",
+                "  }} catch [System.UnauthorizedAccessException] {{\r\n",
+                "    $sq = $Staged.Replace(\"'\", \"''\")\r\n",
+                "    $cq = $Current.Replace(\"'\", \"''\")\r\n",
+                "    $elevCmd = \"Copy-Item -LiteralPath '$sq' -Destination '$cq' -Force -ErrorAction Stop; Remove-Item -LiteralPath '$sq' -Force -ErrorAction SilentlyContinue\"\r\n",
+                "    $bytes = [System.Text.Encoding]::Unicode.GetBytes($elevCmd)\r\n",
+                "    $enc = [Convert]::ToBase64String($bytes)\r\n",
+                "    try {{\r\n",
+                "      Start-Process -FilePath 'powershell.exe' -Verb RunAs -WindowStyle Hidden -Wait -ArgumentList \"-NoProfile -ExecutionPolicy Bypass -EncodedCommand $enc\"\r\n",
+                "    }} catch {{}}\r\n",
+                "    break\r\n",
+                "  }} catch {{\r\n",
+                "    Start-Sleep -Milliseconds 300\r\n",
+                "  }}\r\n",
+                "}}\r\n",
+                "Start-Sleep -Milliseconds 400\r\n",
+                "Start-Process -FilePath $Current\r\n",
+                "Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue\r\n",
+            ),
+            pid = pid,
+            staged = staged_sq,
+            current = current_sq,
         );
-        std::process::Command::new("cmd")
-            .args(["/C", &cmd_line])
+
+        // Write UTF-8 with BOM so Windows PowerShell 5.1 reads non-ASCII user paths accurately.
+        let mut script_bytes = Vec::with_capacity(3 + script.len());
+        script_bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+        script_bytes.extend_from_slice(script.as_bytes());
+        fs::write(&script_path, &script_bytes)
+            .map_err(|e| format!("Không thể tạo script cập nhật: {}", e))?;
+
+        let script_s = script_path.to_string_lossy().to_string();
+        std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-WindowStyle",
+                "Hidden",
+                "-File",
+                &script_s,
+            ])
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map_err(|e| format!("Không thể khởi chạy tiến trình tự cập nhật: {}", e))?;

@@ -43,6 +43,7 @@ import {
   PairingPinDisplayModal,
   PairingPinInputModal,
 } from "./components/Modals";
+import { OnboardingWizard } from "./components/OnboardingWizard";
 import { SettingsView } from "./components/SettingsView";
 import { SpeedSparkline } from "./components/SpeedSparkline";
 import { WebDropModal } from "./components/WebDropModal";
@@ -74,7 +75,7 @@ const MAX_SPARKLINE_SAMPLES = 24;
 
 export default function App() {
   const [license, setLicense] = useState<LicenseStatus | null>(null);
-  const [appVersion, setAppVersion] = useState("1.4.0");
+  const [appVersion, setAppVersion] = useState("1.4.1");
   const [deviceInfo, setDeviceInfo] = useState<DeviceInfo | null>(null);
   const [peers, setPeers] = useState<PeerInfo[]>([]);
   const [selectedPeerId, setSelectedPeerId] = useState<string | null>(null);
@@ -610,7 +611,7 @@ export default function App() {
   }
 
   async function handleDownloadGithubUpdate() {
-    if (!githubUpdate?.download_url || downloadingGithubUpdate) return;
+    if (!githubUpdate?.download_url || downloadingGithubUpdate || applyingUpdate) return;
     setDownloadingGithubUpdate(true);
     setGithubDownloadProgress({ downloaded: 0, total: githubUpdate.asset_size ?? 0, percent: 0 });
     try {
@@ -619,9 +620,11 @@ export default function App() {
         expectedSha256: githubUpdate.expected_sha256,
         version: githubUpdate.latest_version,
       });
-      setPendingUpdate(ready);
-      showToast(`Đã tải & xác thực SHA-256 bản v${ready.version}`);
+      setApplyingUpdate(true);
+      showToast(`Đã xác thực SHA-256 v${ready.version} — đang cài đặt & khởi động lại...`);
+      await invoke("apply_staged_update", { stagedPath: ready.staged_path });
     } catch (err) {
+      setApplyingUpdate(false);
       showToast(`Tải cập nhật thất bại: ${String(err)}`, "error");
     } finally {
       setDownloadingGithubUpdate(false);
@@ -792,7 +795,11 @@ export default function App() {
               onClick={() => setActiveTab("settings")}
               className="cursor-pointer rounded-full bg-gradient-to-r from-[#00D4FF] to-[#2563EB] px-2.5 py-0.5 text-[10px] font-bold text-slate-950 transition hover:brightness-110"
             >
-              Có v{githubUpdate.latest_version}
+              {applyingUpdate
+                ? "Đang cài đặt..."
+                : downloadingGithubUpdate && githubDownloadProgress
+                  ? `Đang tải ${githubDownloadProgress.percent.toFixed(0)}%`
+                  : `Cập nhật v${githubUpdate.latest_version}`}
             </button>
           )}
 
@@ -1410,6 +1417,7 @@ export default function App() {
                 githubUpdate={githubUpdate}
                 checkingGithubUpdate={checkingGithubUpdate}
                 downloadingGithubUpdate={downloadingGithubUpdate}
+                applyingUpdate={applyingUpdate}
                 githubDownloadProgress={githubDownloadProgress}
                 onCheckGithubUpdate={handleCheckGithubUpdate}
                 onDownloadGithubUpdate={handleDownloadGithubUpdate}
@@ -1423,6 +1431,15 @@ export default function App() {
           </div>
         </main>
       </div>
+
+      {/* First-Run Setup Wizard */}
+      {settings && !settings.onboarding_completed && (
+        <OnboardingWizard
+          settings={settings}
+          appVersion={appVersion}
+          onComplete={handleUpdateSettings}
+        />
+      )}
 
       {/* Modals */}
       {pinDisplay && (
