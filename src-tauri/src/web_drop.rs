@@ -6,6 +6,7 @@ use core_transfer::sanitize::{sanitize_relative_path, unique_dest_path};
 use qrcode::render::svg;
 use qrcode::QrCode;
 use rand::RngCore;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -14,9 +15,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::fs::File as AsyncFile;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
 use tokio::sync::watch;
+use tokio_rustls::TlsAcceptor;
 use uuid::Uuid;
 
 pub const DEFAULT_WEB_DROP_PORT: u16 = 47823;
@@ -53,6 +55,8 @@ pub struct WebDropSessionInfo {
     pub files: Vec<WebDropFile>,
     pub expires_at: u64,
     pub ttl_secs: u64,
+    #[serde(default)]
+    pub is_https: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -347,6 +351,7 @@ fn parse_query(query: &str) -> HashMap<String, String> {
 pub async fn start_web_drop_server(
     lan_ip: String,
     preferred_port: u16,
+    use_https: bool,
     app_data_dir: PathBuf,
     download_dir: PathBuf,
     organize_by_date: bool,
@@ -367,8 +372,32 @@ pub async fn start_web_drop_server(
         };
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
 
+    let (tls_acceptor, cert_pem): (Option<TlsAcceptor>, Option<String>) = if use_https {
+        let mut sans = vec![lan_ip.clone(), "localhost".to_string(), "127.0.0.1".to_string()];
+        sans.sort();
+        sans.dedup();
+        let certified = rcgen::generate_simple_self_signed(sans)
+            .map_err(|e| format!("Lỗi tạo chứng chỉ HTTPS tự ký: {}", e))?;
+        let pem = certified.cert.pem();
+        let cert_der = CertificateDer::from(certified.cert.der().to_vec());
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            certified.key_pair.serialize_der(),
+        ));
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let tls_cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("Lỗi cấu hình TLS: {}", e))?
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .map_err(|e| format!("Lỗi nạp chứng chỉ TLS: {}", e))?;
+        (Some(TlsAcceptor::from(Arc::new(tls_cfg))), Some(pem))
+    } else {
+        (None, None)
+    };
+
     let token = generate_session_token();
-    let url = format!("http://{}:{}/?token={}", lan_ip, port, token);
+    let scheme = if use_https { "https" } else { "http" };
+    let url = format!("{}://{}:{}/?token={}", scheme, lan_ip, port, token);
     let qr_svg = generate_qr_svg(&url)?;
     let expires_at = now_unix().saturating_add(ttl_secs);
 
@@ -386,6 +415,7 @@ pub async fn start_web_drop_server(
             files: Vec::new(),
             expires_at,
             ttl_secs,
+            is_https: use_https,
         },
         shared_files: shared_files.clone(),
         devices: devices.clone(),
@@ -415,6 +445,7 @@ pub async fn start_web_drop_server(
     let token_arc = Arc::new(token);
     let app_dir_arc = Arc::new(app_data_dir);
     let dl_dir = Arc::new(download_dir);
+    let cert_pem_arc = Arc::new(cert_pem);
 
     tokio::spawn(async move {
         loop {
@@ -426,6 +457,9 @@ pub async fn start_web_drop_server(
                 }
                 accept_res = listener.accept() => {
                     if let Ok((stream, addr)) = accept_res {
+                        let _ = stream.set_nodelay(true);
+                        let acceptor = tls_acceptor.clone();
+                        let cert_pem = cert_pem_arc.clone();
                         let tok = token_arc.clone();
                         let files_ref = shared_files.clone();
                         let devices_ref = devices.clone();
@@ -436,22 +470,45 @@ pub async fn start_web_drop_server(
                         let dev_cb = on_devices_changed.clone();
                         let clip_cb = on_clipboard_from_mobile.clone();
                         tokio::spawn(async move {
-                            let _ = handle_http_client(
-                                stream,
-                                addr.ip(),
-                                &tok,
-                                expires_at,
-                                files_ref,
-                                devices_ref,
-                                clip_ref,
-                                app_dir,
-                                dl,
-                                organize_by_date,
-                                cb,
-                                dev_cb,
-                                clip_cb,
-                            )
-                            .await;
+                            if let Some(acc) = acceptor {
+                                if let Ok(tls_stream) = acc.accept(stream).await {
+                                    let _ = handle_http_client(
+                                        tls_stream,
+                                        addr.ip(),
+                                        &tok,
+                                        expires_at,
+                                        cert_pem,
+                                        files_ref,
+                                        devices_ref,
+                                        clip_ref,
+                                        app_dir,
+                                        dl,
+                                        organize_by_date,
+                                        cb,
+                                        dev_cb,
+                                        clip_cb,
+                                    )
+                                    .await;
+                                }
+                            } else {
+                                let _ = handle_http_client(
+                                    stream,
+                                    addr.ip(),
+                                    &tok,
+                                    expires_at,
+                                    cert_pem,
+                                    files_ref,
+                                    devices_ref,
+                                    clip_ref,
+                                    app_dir,
+                                    dl,
+                                    organize_by_date,
+                                    cb,
+                                    dev_cb,
+                                    clip_cb,
+                                )
+                                .await;
+                            }
                         });
                     }
                 }
@@ -463,11 +520,12 @@ pub async fn start_web_drop_server(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn handle_http_client(
-    mut stream: TcpStream,
+async fn handle_http_client<S>(
+    mut stream: S,
     peer_ip: IpAddr,
     expected_token: &str,
     expires_at: u64,
+    cert_pem: Arc<Option<String>>,
     shared_files: Arc<RwLock<Vec<WebDropFile>>>,
     devices: Arc<RwLock<HashMap<String, WebDropDeviceRequest>>>,
     shared_clipboard_text: Arc<RwLock<String>>,
@@ -477,8 +535,10 @@ async fn handle_http_client(
     on_uploaded: OnFileUploaded,
     on_devices_changed: OnDevicesChanged,
     on_clipboard_from_mobile: OnClipboardFromMobile,
-) -> std::io::Result<()> {
-    let _ = stream.set_nodelay(true);
+) -> std::io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
 
     // Read HTTP headers up to \r\n\r\n
     let mut buf = Vec::with_capacity(4096);
@@ -636,9 +696,30 @@ async fn handle_http_client(
         return Ok(());
     }
 
+    if method == "GET" && path == "/ca.crt" {
+        if let Some(ref pem) = *cert_pem {
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/x-x509-ca-cert\r\nContent-Disposition: attachment; filename=\"ljruidrop-lan.crt\"\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                pem.len()
+            );
+            stream.write_all(head.as_bytes()).await?;
+            stream.write_all(pem.as_bytes()).await?;
+            stream.flush().await?;
+        } else {
+            write_simple_response(
+                &mut stream,
+                "404 Not Found",
+                "text/plain; charset=utf-8",
+                b"HTTPS is not enabled for this session.",
+            )
+            .await?;
+        }
+        return Ok(());
+    }
+
     match (method, path) {
         ("GET", "/") => {
-            let html = render_mobile_page(expected_token);
+            let html = render_mobile_page(expected_token, cert_pem.is_some());
             write_simple_response(
                 &mut stream,
                 "200 OK",
@@ -661,7 +742,23 @@ async fn handle_http_client(
                         "sizes": "256x256",
                         "type": "image/png"
                     }
-                ]
+                ],
+                "share_target": {
+                    "action": format!("/share-target?token={}", expected_token),
+                    "method": "POST",
+                    "enctype": "multipart/form-data",
+                    "params": {
+                        "title": "title",
+                        "text": "text",
+                        "url": "url",
+                        "files": [
+                            {
+                                "name": "files",
+                                "accept": ["*/*"]
+                            }
+                        ]
+                    }
+                }
             })
             .to_string();
             write_simple_response(
@@ -835,6 +932,26 @@ async fn handle_http_client(
             };
             stream_file_download(&mut stream, &file_entry).await?;
         }
+        ("POST", "/share-target") => {
+            let content_len: u64 = headers
+                .get("content-length")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            let content_type = headers.get("content-type").cloned().unwrap_or_default();
+            handle_share_target(
+                &mut stream,
+                leftover,
+                content_len,
+                &content_type,
+                expected_token,
+                &download_dir,
+                organize_by_date,
+                &shared_clipboard_text,
+                on_uploaded,
+                on_clipboard_from_mobile,
+            )
+            .await?;
+        }
         ("POST", "/upload") => {
             let content_len: u64 = headers
                 .get("content-length")
@@ -864,15 +981,18 @@ async fn handle_http_client(
     Ok(())
 }
 
-async fn handle_streaming_upload(
-    stream: &mut TcpStream,
+async fn handle_streaming_upload<S>(
+    stream: &mut S,
     leftover: &[u8],
     content_length: u64,
     raw_name: &str,
     download_dir: &Path,
     organize_by_date: bool,
     on_uploaded: OnFileUploaded,
-) -> std::io::Result<()> {
+) -> std::io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let base_name = raw_name
         .rsplit(['/', '\\'])
         .next()
@@ -979,7 +1099,10 @@ async fn handle_streaming_upload(
     Ok(())
 }
 
-async fn stream_file_download(stream: &mut TcpStream, entry: &WebDropFile) -> std::io::Result<()> {
+async fn stream_file_download<S>(stream: &mut S, entry: &WebDropFile) -> std::io::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
     let mut file = match AsyncFile::open(&entry.path).await {
         Ok(f) => f,
         Err(_) => {
@@ -1012,12 +1135,15 @@ async fn stream_file_download(stream: &mut TcpStream, entry: &WebDropFile) -> st
     Ok(())
 }
 
-async fn read_request_body(
-    stream: &mut TcpStream,
+async fn read_request_body<S>(
+    stream: &mut S,
     leftover: &[u8],
     content_length: u64,
     max_bytes: usize,
-) -> Result<Vec<u8>, ()> {
+) -> Result<Vec<u8>, ()>
+where
+    S: AsyncRead + Unpin,
+{
     let target_len = content_length as usize;
     if target_len > max_bytes {
         return Err(());
@@ -1039,12 +1165,15 @@ async fn read_request_body(
     Ok(body)
 }
 
-async fn write_simple_response(
-    stream: &mut TcpStream,
+async fn write_simple_response<S>(
+    stream: &mut S,
     status: &str,
     content_type: &str,
     body: &[u8],
-) -> std::io::Result<()> {
+) -> std::io::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
     let head = format!(
         "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         status,
@@ -1058,6 +1187,264 @@ async fn write_simple_response(
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+const MAX_SHARE_TARGET_BYTES: usize = 64 * 1024 * 1024;
+
+fn extract_multipart_boundary(content_type: &str) -> Option<String> {
+    for part in content_type.split(';') {
+        let trimmed = part.trim();
+        if let Some(val) = trimmed.strip_prefix("boundary=").or_else(|| {
+            trimmed
+                .get(..9)
+                .filter(|p| p.eq_ignore_ascii_case("boundary="))
+                .map(|_| &trimmed[9..])
+        }) {
+            let clean = val.trim().trim_matches('"').to_string();
+            if !clean.is_empty() {
+                return Some(clean);
+            }
+        }
+    }
+    None
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8], start: usize) -> Option<usize> {
+    if needle.is_empty() || start + needle.len() > haystack.len() {
+        return None;
+    }
+    haystack[start..]
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .map(|pos| start + pos)
+}
+
+fn parse_disposition_param(header_line: &str, key: &str) -> Option<String> {
+    let needle = format!("{}=", key);
+    for seg in header_line.split(';') {
+        let t = seg.trim();
+        if t.len() >= needle.len() && t[..needle.len()].eq_ignore_ascii_case(&needle) {
+            let val = t[needle.len()..].trim().trim_matches('"');
+            return Some(val.to_string());
+        }
+    }
+    None
+}
+
+struct MultipartItem<'a> {
+    name: String,
+    filename: Option<String>,
+    data: &'a [u8],
+}
+
+fn parse_multipart_form<'a>(body: &'a [u8], boundary: &str) -> Vec<MultipartItem<'a>> {
+    let marker = format!("--{}", boundary).into_bytes();
+    let mut items = Vec::new();
+    let mut cursor = match find_bytes(body, &marker, 0) {
+        Some(pos) => pos + marker.len(),
+        None => return items,
+    };
+
+    loop {
+        if body[cursor..].starts_with(b"--") {
+            break;
+        }
+        if body[cursor..].starts_with(b"\r\n") {
+            cursor += 2;
+        } else if body[cursor..].starts_with(b"\n") {
+            cursor += 1;
+        } else {
+            break;
+        }
+
+        let Some(rel_hdr_end) = find_header_end(&body[cursor..]) else {
+            break;
+        };
+        let hdr_str = String::from_utf8_lossy(&body[cursor..cursor + rel_hdr_end]);
+        let data_start = cursor + rel_hdr_end + 4;
+
+        let Some(next_marker) = find_bytes(body, &marker, data_start) else {
+            break;
+        };
+        let mut data_end = next_marker;
+        if data_end >= 2 && &body[data_end - 2..data_end] == b"\r\n" {
+            data_end -= 2;
+        } else if data_end >= 1 && body[data_end - 1] == b'\n' {
+            data_end -= 1;
+        }
+
+        let mut field_name = String::new();
+        let mut filename = None;
+        for line in hdr_str.lines() {
+            if line.to_ascii_lowercase().starts_with("content-disposition:") {
+                if let Some(n) = parse_disposition_param(line, "name") {
+                    field_name = n;
+                }
+                if let Some(f) = parse_disposition_param(line, "filename") {
+                    if !f.trim().is_empty() {
+                        filename = Some(f);
+                    }
+                }
+            }
+        }
+
+        items.push(MultipartItem {
+            name: field_name,
+            filename,
+            data: &body[data_start..data_end],
+        });
+        cursor = next_marker + marker.len();
+    }
+
+    items
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_share_target<S>(
+    stream: &mut S,
+    leftover: &[u8],
+    content_length: u64,
+    content_type: &str,
+    expected_token: &str,
+    download_dir: &Path,
+    organize_by_date: bool,
+    shared_clipboard_text: &Arc<RwLock<String>>,
+    on_uploaded: OnFileUploaded,
+    on_clipboard_from_mobile: OnClipboardFromMobile,
+) -> std::io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let Ok(body) =
+        read_request_body(stream, leftover, content_length, MAX_SHARE_TARGET_BYTES).await
+    else {
+        write_simple_response(
+            stream,
+            "400 Bad Request",
+            "text/plain; charset=utf-8",
+            b"Share payload too large or truncated",
+        )
+        .await?;
+        return Ok(());
+    };
+
+    let mut saved_count = 0usize;
+    let mut text_parts: Vec<String> = Vec::new();
+
+    if let Some(boundary) = extract_multipart_boundary(content_type) {
+        let parts = parse_multipart_form(&body, &boundary);
+        for part in parts {
+            if let Some(raw_filename) = part.filename {
+                let base_name = raw_filename
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("shared_file.bin");
+                let safe_rel = sanitize_relative_path(base_name)
+                    .unwrap_or_else(|_| PathBuf::from("shared_file.bin"));
+                let target_root = if organize_by_date {
+                    download_dir.join(today_date_folder())
+                } else {
+                    download_dir.to_path_buf()
+                };
+                fs::create_dir_all(&target_root)?;
+                let final_path = unique_dest_path(&target_root, &safe_rel);
+                let part_path = PathBuf::from(format!("{}.ljruidrop.part", final_path.display()));
+                fs::write(&part_path, part.data)?;
+                fs::rename(&part_path, &final_path)?;
+
+                let size = part.data.len() as u64;
+                let saved_str = final_path.to_string_lossy().to_string();
+                let display_name = final_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(base_name)
+                    .to_string();
+                let ts = now_unix();
+                let hist_item = TransferHistoryItem {
+                    id: Uuid::new_v4().to_string(),
+                    direction: TransferDirection::Receive,
+                    peer_name: "Web Share Target".to_string(),
+                    file_name: display_name.clone(),
+                    file_count: 1,
+                    total_bytes: size,
+                    avg_speed_mbps: 0.0,
+                    verified_blake3: true,
+                    status: TransferStatus::Completed,
+                    timestamp: ts,
+                    saved_paths: vec![saved_str.clone()],
+                    is_clipboard: false,
+                    quick_text: None,
+                };
+                let notice = WebDropReceivedNotice {
+                    file_name: display_name,
+                    saved_path: saved_str,
+                    size,
+                    timestamp: ts,
+                };
+                on_uploaded(hist_item, notice);
+                saved_count += 1;
+            } else if matches!(part.name.as_str(), "title" | "text" | "url") {
+                let val = String::from_utf8_lossy(part.data).trim().to_string();
+                if !val.is_empty() && !text_parts.contains(&val) {
+                    text_parts.push(val);
+                }
+            }
+        }
+    } else {
+        let form = parse_query(&String::from_utf8_lossy(&body));
+        for key in ["title", "text", "url"] {
+            if let Some(val) = form.get(key) {
+                let t = val.trim().to_string();
+                if !t.is_empty() && !text_parts.contains(&t) {
+                    text_parts.push(t);
+                }
+            }
+        }
+    }
+
+    let sent_clip = if !text_parts.is_empty() {
+        let combined = text_parts.join("\n");
+        *shared_clipboard_text.write().unwrap() = combined.clone();
+        on_clipboard_from_mobile(combined);
+        true
+    } else {
+        false
+    };
+
+    let redirect_url = format!("/?token={}", expected_token);
+    let summary = match (saved_count > 0, sent_clip) {
+        (true, true) => format!("Đã nhận {} tệp và nội dung Clipboard lên PC.", saved_count),
+        (true, false) => format!("Đã nhận {} tệp chia sẻ vào thư mục PC.", saved_count),
+        (false, true) => "Đã gửi văn bản/liên kết lên Clipboard PC.".to_string(),
+        (false, false) => "Không có dữ liệu nào trong yêu cầu chia sẻ.".to_string(),
+    };
+    let html = format!(
+        r##"<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<meta http-equiv="refresh" content="2;url={url}" />
+<title>LjruiDrop Share Target</title>
+<style>
+  body {{ margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center; padding:20px; background:#060911; color:#E2E8F0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }}
+  .card {{ max-width:400px; width:100%; background:#0B101D; border:1px solid rgba(0,212,255,0.28); border-radius:16px; padding:22px; text-align:center; }}
+  a {{ display:inline-block; margin-top:14px; padding:10px 16px; border-radius:10px; background:linear-gradient(90deg,#00D4FF,#2563EB); color:#020617; font-weight:700; text-decoration:none; font-size:13px; }}
+</style>
+</head>
+<body>
+  <div class="card">
+    <h2 style="margin:0 0 8px;color:#fff;font-size:18px">Đã chuyển sang PC</h2>
+    <p style="margin:0;font-size:13px;color:#94A3B8">{summary}</p>
+    <a href="{url}">Quay lại Web Drop</a>
+  </div>
+</body>
+</html>"##,
+        url = redirect_url,
+        summary = escape_html(&summary),
+    );
+    write_simple_response(stream, "200 OK", "text/html; charset=utf-8", html.as_bytes()).await
 }
 
 fn escape_html(s: &str) -> String {
@@ -1147,7 +1534,15 @@ setTimeout(poll, 60);
     )
 }
 
-fn render_mobile_page(token: &str) -> String {
+fn render_mobile_page(token: &str, is_https: bool) -> String {
+    let https_badge = if is_https {
+        format!(
+            r##"<div class="meta" style="margin-top:6px;color:#34D399">🔒 HTTPS cục bộ đang bật (Clipboard 1 chạm &amp; Share PWA sẵn sàng) • <a href="/ca.crt?token={token}" style="color:#67E8F9">Tải chứng chỉ (.crt)</a></div>"##,
+            token = token
+        )
+    } else {
+        r##"<div class="meta" style="margin-top:6px;color:#FBBF24">⚠ Chế độ HTTP: hãy bật HTTPS trên PC nếu trình duyệt chặn Dán 1 chạm hoặc Cài PWA Share.</div>"##.to_string()
+    };
     format!(
         r##"<!doctype html>
 <html lang="vi">
@@ -1199,6 +1594,7 @@ fn render_mobile_page(token: &str) -> String {
       <input id="rememberChk" type="checkbox" />
     </label>
     <div id="rememberNote" class="meta" style="margin-top:4px"></div>
+    {https_badge}
   </div>
 
   <div class="card">
@@ -1217,6 +1613,7 @@ fn render_mobile_page(token: &str) -> String {
       <button class="btn-sec" onclick="loadClipboard()">Đồng bộ từ PC</button>
     </div>
     <textarea id="clipInput" placeholder="Dán hoặc nhập văn bản để gửi lên Clipboard PC..."></textarea>
+    <button class="btn" style="margin-top:8px;padding:10px 12px;font-size:13px;background:linear-gradient(90deg,#10B981,#00D4FF)" onclick="pasteAndSendClipboard()">📋 Dán &amp; Gửi ngay từ Clipboard</button>
     <div class="row" style="margin-top:8px">
       <button class="btn-sec" style="flex:1" onclick="copyFromPc()">Copy text từ PC</button>
       <button class="btn" style="flex:1;padding:9px 12px;font-size:13px" onclick="sendClipboardToPc()">Gửi lên Clipboard PC</button>
@@ -1459,6 +1856,28 @@ async function copyFromPc() {{
   }}
 }}
 
+async function pasteAndSendClipboard() {{
+  const msg = document.getElementById("clipMsg");
+  const input = document.getElementById("clipInput");
+  if (!navigator.clipboard || !navigator.clipboard.readText) {{
+    input.focus();
+    msg.textContent = "Trình duyệt không hỗ trợ đọc Clipboard tự động — hãy bấm giữ vào ô trên rồi Dán.";
+    return;
+  }}
+  try {{
+    const text = await navigator.clipboard.readText();
+    if (!text) {{
+      msg.textContent = "Clipboard điện thoại đang trống.";
+      return;
+    }}
+    input.value = text;
+    await sendClipboardToPc();
+  }} catch {{
+    input.focus();
+    msg.textContent = "Trình duyệt chặn đọc Clipboard tự động (hãy bật HTTPS trên PC hoặc Dán thủ công vào ô trên).";
+  }}
+}}
+
 async function sendClipboardToPc() {{
   const text = document.getElementById("clipInput").value;
   const msg = document.getElementById("clipMsg");
@@ -1499,13 +1918,15 @@ loadClipboard();
 </script>
 </body>
 </html>"##,
-        token = token
+        token = token,
+        https_badge = https_badge
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::net::TcpStream;
 
     #[test]
     fn session_token_is_128_bit_hex_and_validates_strictly() {
@@ -1539,6 +1960,7 @@ mod tests {
         let handle = start_web_drop_server(
             "127.0.0.1".to_string(),
             0,
+            false,
             dir.join("data"),
             dir.join("downloads"),
             false,
@@ -1648,6 +2070,7 @@ mod tests {
         let handle = start_web_drop_server(
             "127.0.0.1".to_string(),
             0,
+            false,
             dir.join("data"),
             dir.join("downloads"),
             false,
@@ -1690,6 +2113,7 @@ mod tests {
         let handle = start_web_drop_server(
             "127.0.0.1".to_string(),
             0,
+            false,
             data_dir.clone(),
             dir.join("downloads"),
             false,
@@ -1763,6 +2187,7 @@ mod tests {
         let handle2 = start_web_drop_server(
             "127.0.0.1".to_string(),
             0,
+            false,
             data_dir.clone(),
             dir.join("downloads"),
             false,
@@ -1789,6 +2214,114 @@ mod tests {
         assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200 OK"));
 
         handle2.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn web_drop_https_and_share_target_multipart_saves_files_and_text() {
+        let dir = std::env::temp_dir().join(format!("ljruidrop_webdrop_share_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let uploaded_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let uploaded_flag_c = uploaded_flag.clone();
+        let received_clip = Arc::new(RwLock::new(String::new()));
+        let received_clip_c = received_clip.clone();
+
+        // Check HTTPS URL & cert generation
+        let https_handle = start_web_drop_server(
+            "127.0.0.1".to_string(),
+            0,
+            true,
+            dir.join("data_tls"),
+            dir.join("downloads_tls"),
+            false,
+            vec![],
+            String::new(),
+            WEB_DROP_TTL_SECS,
+            Arc::new(|_, _| {}),
+            Arc::new(|_| {}),
+            Arc::new(|_| {}),
+            Arc::new(|| {}),
+        )
+        .await
+        .expect("start HTTPS web drop");
+        assert!(https_handle.info.is_https);
+        assert!(https_handle.info.url.starts_with("https://127.0.0.1:"));
+        https_handle.shutdown();
+
+        // Check Share Target multipart upload & manifest
+        let handle = start_web_drop_server(
+            "127.0.0.1".to_string(),
+            0,
+            false,
+            dir.join("data"),
+            dir.join("downloads"),
+            false,
+            vec![],
+            String::new(),
+            WEB_DROP_TTL_SECS,
+            Arc::new(move |_, _| {
+                uploaded_flag_c.store(true, std::sync::atomic::Ordering::SeqCst);
+            }),
+            Arc::new(|_| {}),
+            Arc::new(move |txt| {
+                *received_clip_c.write().unwrap() = txt;
+            }),
+            Arc::new(|| {}),
+        )
+        .await
+        .unwrap();
+
+        let port = handle.info.port;
+        let tok = handle.info.token.clone();
+
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s.write_all(format!("GET /?token={} HTTP/1.1\r\nHost: localhost\r\n\r\n", tok).as_bytes())
+            .await
+            .unwrap();
+        let mut _dump = Vec::new();
+        s.read_to_end(&mut _dump).await.unwrap();
+        handle.set_device_approval("127.0.0.1", true);
+
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s.write_all(
+            format!(
+                "GET /manifest.webmanifest?token={} HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                tok
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut man_resp = Vec::new();
+        s.read_to_end(&mut man_resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&man_resp).contains("share_target"));
+
+        let boundary = "----LjruiDropBoundary123";
+        let multipart_body = format!(
+            "--{b}\r\nContent-Disposition: form-data; name=\"url\"\r\n\r\nhttps://example.com/shared\r\n--{b}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"shared_note.txt\"\r\nContent-Type: text/plain\r\n\r\nHello from mobile Share sheet!\r\n--{b}--\r\n",
+            b = boundary
+        );
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let req = format!(
+            "POST /share-target?token={} HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data; boundary={}\r\nContent-Length: {}\r\n\r\n{}",
+            tok,
+            boundary,
+            multipart_body.len(),
+            multipart_body
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200 OK"));
+        assert!(uploaded_flag.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            fs::read(dir.join("downloads").join("shared_note.txt")).unwrap(),
+            b"Hello from mobile Share sheet!"
+        );
+        assert_eq!(*received_clip.read().unwrap(), "https://example.com/shared");
+
+        handle.shutdown();
         let _ = fs::remove_dir_all(&dir);
     }
 }

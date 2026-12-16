@@ -13,3 +13,6 @@ thiserror = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 winreg = "0.52"
+
+[target.'cfg(unix)'.dependencies]
+png = "0.17"

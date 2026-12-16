@@ -39,6 +39,38 @@ export interface TrustedPeer {
   device_name: string;
   identity_pubkey_hex: string;
   paired_at: number;
+  alias?: string | null;
+  custom_download_dir?: string | null;
+  auto_accept_override?: boolean | null;
+  pinned: boolean;
+}
+
+export interface SyncPairConfig {
+  id: string;
+  local_dir: string;
+  peer_id: string;
+  peer_name: string;
+  enabled: boolean;
+  ignore_patterns: string[];
+}
+
+export interface PendingSnipImage {
+  width: number;
+  height: number;
+  png_base64: string;
+}
+
+export interface LanBenchmarkReport {
+  peer_id: string;
+  peer_name: string;
+  latency_ms: number;
+  jitter_ms: number;
+  throughput_mb_s: number;
+  throughput_mbps: number;
+  bytes_sent: number;
+  duration_ms: number;
+  streams_used: number;
+  diagnosis: string;
 }
 
 export interface IncompleteTransferInfo {
@@ -62,6 +94,8 @@ export interface PeerInfo {
   is_trusted: boolean;
   last_seen: number;
   online: boolean;
+  alias?: string | null;
+  pinned: boolean;
 }
 
 export interface FileOffer {
@@ -149,6 +183,7 @@ export interface AppSettings {
   onboarding_completed: boolean;
   room_passphrase: string;
   strict_tofu: boolean;
+  sync_pairs: SyncPairConfig[];
 }
 
 export interface ClipboardNotice {
@@ -200,6 +235,7 @@ export interface WebDropSessionInfo {
   files: WebDropFile[];
   expires_at: number;
   ttl_secs: number;
+  is_https: boolean;
 }
 
 export interface WebDropReceivedNotice {

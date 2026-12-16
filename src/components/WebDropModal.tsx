@@ -8,6 +8,7 @@ import {
   Clock,
   Copy,
   FilePlus,
+  Lock,
   QrCode,
   RefreshCw,
   Send,
@@ -53,39 +54,44 @@ export function WebDropModal({ onClose, onNotify }: Props) {
   const [copied, setCopied] = useState(false);
   const [expired, setExpired] = useState(false);
   const [remainingSecs, setRemainingSecs] = useState(600);
+  const [useHttps, setUseHttps] = useState(false);
 
-  const startNewSession = useCallback(async (keepPaths: string[] = []) => {
-    setLoading(true);
-    setError(null);
-    setExpired(false);
-    setDevices([]);
-    try {
-      const info = await invoke<WebDropSessionInfo>("start_web_drop", {
-        sharedPaths: keepPaths,
-      });
-      setSession(info);
-      setFiles(info.files);
-      const [clipInit, remList] = await Promise.all([
-        invoke<string>("get_web_drop_clipboard").catch(() => ""),
-        invoke<WebDropRememberedDevice[]>("get_web_drop_remembered_devices").catch(() => []),
-      ]);
-      if (clipInit) setClipText(clipInit);
-      setRememberedDevices(remList);
-      const nowSecs = Math.floor(Date.now() / 1000);
-      setRemainingSecs(Math.max(0, info.expires_at - nowSecs));
-      setLoading(false);
-    } catch (err) {
-      setError(String(err));
-      setLoading(false);
-    }
-  }, []);
+  const startNewSession = useCallback(
+    async (keepPaths: string[] = [], httpsMode = useHttps) => {
+      setLoading(true);
+      setError(null);
+      setExpired(false);
+      setDevices([]);
+      try {
+        const info = await invoke<WebDropSessionInfo>("start_web_drop", {
+          sharedPaths: keepPaths,
+          useHttps: httpsMode,
+        });
+        setSession(info);
+        setFiles(info.files);
+        const [clipInit, remList] = await Promise.all([
+          invoke<string>("get_web_drop_clipboard").catch(() => ""),
+          invoke<WebDropRememberedDevice[]>("get_web_drop_remembered_devices").catch(() => []),
+        ]);
+        if (clipInit) setClipText(clipInit);
+        setRememberedDevices(remList);
+        const nowSecs = Math.floor(Date.now() / 1000);
+        setRemainingSecs(Math.max(0, info.expires_at - nowSecs));
+        setLoading(false);
+      } catch (err) {
+        setError(String(err));
+        setLoading(false);
+      }
+    },
+    [useHttps],
+  );
 
   useEffect(() => {
     let active = true;
     const unsubs: Array<() => void> = [];
 
     (async () => {
-      await startNewSession([]);
+      await startNewSession([], false);
       if (!active) {
         void invoke("stop_web_drop");
         return;
@@ -123,7 +129,8 @@ export function WebDropModal({ onClose, onNotify }: Props) {
       unsubs.forEach((fn) => fn());
       void invoke("stop_web_drop");
     };
-  }, [startNewSession]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Live 1s countdown for 10-minute anti-hijack expiry
   useEffect(() => {
@@ -353,6 +360,51 @@ export function WebDropModal({ onClose, onNotify }: Props) {
                         {copied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
                         {copied ? "Đã copy" : "Copy"}
                       </button>
+                    </div>
+
+                    {/* HTTP / HTTPS Mode Switcher */}
+                    <div className="mt-2.5 flex w-full flex-col gap-1.5 rounded-xl border border-slate-800/90 bg-[#0B101D]/80 p-2.5 text-left">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-200">
+                          <Lock className={`h-3.5 w-3.5 ${useHttps ? "text-emerald-400" : "text-slate-400"}`} />
+                          {useHttps ? "HTTPS Tự ký (Clipboard & Share PWA)" : "HTTP Cục bộ (Mặc định)"}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const next = !useHttps;
+                            setUseHttps(next);
+                            void startNewSession(
+                              files.map((f) => f.path),
+                              next,
+                            );
+                          }}
+                          className={`cursor-pointer rounded-lg px-2.5 py-1 text-[11px] font-semibold transition ${
+                            useHttps
+                              ? "bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30"
+                              : "bg-cyan-500/15 text-cyan-300 hover:bg-cyan-500/25"
+                          }`}
+                        >
+                          {useHttps ? "Chuyển HTTP" : "Bật HTTPS"}
+                        </button>
+                      </div>
+                      <p className="text-[10px] text-slate-400">
+                        {useHttps
+                          ? "Đã mở khóa Clipboard 1 chạm & Web Share Target. Trên điện thoại bấm Tiếp tục (hoặc tải chứng chỉ .crt)."
+                          : "Bật HTTPS nếu cần nút Dán Clipboard 1 chạm trên iOS/Android hoặc cài PWA Share Target."}
+                      </p>
+                      {session.is_https && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const certUrl = `${session.url.split("/?")[0]}/ca.crt?token=${session.token}`;
+                            void invoke("open_external_url", { url: certUrl });
+                          }}
+                          className="self-start cursor-pointer text-[10px] font-semibold text-cyan-300 hover:underline"
+                        >
+                          Tải chứng chỉ tự ký (ljruidrop-lan.crt)
+                        </button>
+                      )}
                     </div>
 
                     {/* Device Access Log */}

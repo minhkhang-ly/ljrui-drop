@@ -42,6 +42,7 @@ pub const MAX_CLIPBOARD_BYTES: u64 = 64 * 1024 * 1024; // 64 MB cap
 
 const FRAME_CONTROL: u8 = 0x01;
 const FRAME_CHUNK: u8 = 0x02;
+const FRAME_BENCHMARK: u8 = 0x03;
 const CHUNK_FLAG_LZ4: u8 = 0x01;
 const CHUNK_HEADER_LEN: usize = 4 + 4 + 4 + 1 + 32; // 45 bytes
 
@@ -92,6 +93,8 @@ pub enum WireMessage {
         update_version: Option<String>,
         #[serde(default)]
         update_sha256: Option<String>,
+        #[serde(default)]
+        sync_pair_id: Option<String>,
     },
     TransferAccept {
         transfer_id: String,
@@ -141,6 +144,19 @@ pub enum WireMessage {
     },
     QuickTextAck {
         transfer_id: String,
+    },
+    BenchmarkPing {
+        nonce: u64,
+    },
+    BenchmarkPong {
+        nonce: u64,
+    },
+    BenchmarkSink {
+        total_bytes: u64,
+    },
+    BenchmarkAck {
+        received_bytes: u64,
+        elapsed_ms: u64,
     },
 }
 
@@ -263,6 +279,7 @@ impl ChunkFrame {
 pub enum Frame {
     Control(WireMessage),
     Chunk(ChunkFrame),
+    Benchmark(usize),
 }
 
 async fn write_raw_frame(stream: &mut TcpStream, data: &[u8]) -> Result<(), TransferError> {
@@ -354,6 +371,14 @@ impl EncryptedStream {
         write_raw_frame(&mut self.stream, &ct).await
     }
 
+    pub async fn send_benchmark_data(&mut self, data: &[u8]) -> Result<(), TransferError> {
+        let mut plain = Vec::with_capacity(1 + data.len());
+        plain.push(FRAME_BENCHMARK);
+        plain.extend_from_slice(data);
+        let ct = self.cipher.encrypt(&plain)?;
+        write_raw_frame(&mut self.stream, &ct).await
+    }
+
     pub async fn recv_frame(&mut self) -> Result<Frame, TransferError> {
         let ct = read_raw_frame(&mut self.stream).await?;
         let plain = self.cipher.decrypt(&ct)?;
@@ -369,6 +394,7 @@ impl EncryptedStream {
                 let chunk = ChunkFrame::decode(&plain[1..])?;
                 Ok(Frame::Chunk(chunk))
             }
+            FRAME_BENCHMARK => Ok(Frame::Benchmark(plain.len() - 1)),
             tag => Err(TransferError::Protocol(format!("unknown frame tag: {}", tag))),
         }
     }

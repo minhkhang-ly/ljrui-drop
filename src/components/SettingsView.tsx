@@ -1,7 +1,10 @@
 import { useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
+  Activity,
   Check,
+  ChevronDown,
+  ChevronUp,
   CloudDownload,
   Copy,
   ExternalLink,
@@ -13,6 +16,8 @@ import {
   Github,
   KeyRound,
   Keyboard,
+  Pin,
+  Plus,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
@@ -24,7 +29,9 @@ import {
   type AppSettings,
   type GithubUpdateInfo,
   type GithubUpdateProgress,
+  type LanBenchmarkReport,
   type PeerInfo,
+  type SyncPairConfig,
   type TrustedPeer,
 } from "../types";
 
@@ -34,6 +41,7 @@ interface Props {
   networkFingerprint: string;
   firewallReady: boolean | null;
   firewallBusy: boolean;
+  peers: PeerInfo[];
   selectedPeers: PeerInfo[];
   trustedPeers: TrustedPeer[];
   pushingUpdate: boolean;
@@ -48,6 +56,15 @@ interface Props {
   onEnsureFirewall: () => Promise<void>;
   onUpdateSettings: (next: AppSettings) => Promise<void>;
   onRemoveTrustedPeer: (deviceId: string) => Promise<void>;
+  onUpdateTrustedPeerRules: (
+    deviceId: string,
+    alias: string | null,
+    customDownloadDir: string | null,
+    autoAcceptOverride: boolean | null,
+    pinned: boolean,
+  ) => Promise<void>;
+  onTriggerFolderSync: (pairId?: string) => Promise<void>;
+  onRunLanBenchmark: (peerId: string, sizeMb: number) => Promise<LanBenchmarkReport>;
   onOpenDownloadFolder: (path?: string) => void;
   onOpenExternalUrl: (url: string) => void;
 }
@@ -71,12 +88,24 @@ type BoolSettingKey =
   | "hot_drop_enabled"
   | "strict_tofu";
 
+const DEFAULT_SYNC_IGNORES = [
+  ".git",
+  "node_modules",
+  "target",
+  ".DS_Store",
+  "Thumbs.db",
+  "*.ljruidrop.part",
+  "*.ljruipart",
+  "*.tmp",
+];
+
 export function SettingsView({
   settings,
   appVersion,
   networkFingerprint,
   firewallReady,
   firewallBusy,
+  peers,
   selectedPeers,
   trustedPeers,
   pushingUpdate,
@@ -91,6 +120,9 @@ export function SettingsView({
   onEnsureFirewall,
   onUpdateSettings,
   onRemoveTrustedPeer,
+  onUpdateTrustedPeerRules,
+  onTriggerFolderSync,
+  onRunLanBenchmark,
   onOpenDownloadFolder,
   onOpenExternalUrl,
 }: Props) {
@@ -98,7 +130,148 @@ export function SettingsView({
   const [saving, setSaving] = useState(false);
   const [passphraseInput, setPassphraseInput] = useState(settings.room_passphrase ?? "");
   const [showPassphrase, setShowPassphrase] = useState(false);
+
+  // Live Folder Sync state
+  const [newSyncDir, setNewSyncDir] = useState("");
+  const [newSyncPeerId, setNewSyncPeerId] = useState("");
+  const [newSyncIgnores, setNewSyncIgnores] = useState(DEFAULT_SYNC_IGNORES.join(", "));
+  const [syncingPairId, setSyncingPairId] = useState<string | null>(null);
+
+  // LAN Benchmark state
+  const onlinePeers = peers.filter((p) => p.online);
   const onlineSelectedPeers = selectedPeers.filter((p) => p.online);
+  const [benchPeerId, setBenchPeerId] = useState<string>(
+    onlineSelectedPeers[0]?.device_id ?? onlinePeers[0]?.device_id ?? "",
+  );
+  const [benchSizeMb, setBenchSizeMb] = useState<number>(128);
+  const [benchRunning, setBenchRunning] = useState(false);
+  const [benchReport, setBenchReport] = useState<LanBenchmarkReport | null>(null);
+  const [benchError, setBenchError] = useState<string | null>(null);
+
+  // Per-Peer Rules editor state
+  const [editingPeerId, setEditingPeerId] = useState<string | null>(null);
+  const [ruleAlias, setRuleAlias] = useState("");
+  const [ruleDir, setRuleDir] = useState("");
+  const [ruleAutoAccept, setRuleAutoAccept] = useState<"default" | "always" | "ask">("default");
+  const [rulePinned, setRulePinned] = useState(false);
+
+  const effectiveBenchPeerId = onlinePeers.some((p) => p.device_id === benchPeerId)
+    ? benchPeerId
+    : (onlineSelectedPeers[0]?.device_id ?? onlinePeers[0]?.device_id ?? "");
+
+  function openRuleEditor(tp: TrustedPeer) {
+    if (editingPeerId === tp.device_id) {
+      setEditingPeerId(null);
+      return;
+    }
+    setEditingPeerId(tp.device_id);
+    setRuleAlias(tp.alias ?? "");
+    setRuleDir(tp.custom_download_dir ?? "");
+    setRuleAutoAccept(
+      tp.auto_accept_override === true
+        ? "always"
+        : tp.auto_accept_override === false
+          ? "ask"
+          : "default",
+    );
+    setRulePinned(Boolean(tp.pinned));
+  }
+
+  async function saveRuleEditor(deviceId: string) {
+    setSaving(true);
+    try {
+      await onUpdateTrustedPeerRules(
+        deviceId,
+        ruleAlias.trim() || null,
+        ruleDir.trim() || null,
+        ruleAutoAccept === "default" ? null : ruleAutoAccept === "always",
+        rulePinned,
+      );
+      setEditingPeerId(null);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function pickSyncFolder() {
+    const selected = await open({
+      directory: true,
+      multiple: false,
+      title: "Chọn thư mục đồng bộ 2 chiều (Live Folder Sync)",
+    });
+    if (selected && typeof selected === "string") {
+      setNewSyncDir(selected);
+    }
+  }
+
+  async function addSyncPair() {
+    const peerId = newSyncPeerId || onlinePeers[0]?.device_id || trustedPeers[0]?.device_id;
+    if (!newSyncDir.trim() || !peerId) return;
+    const peerObj =
+      peers.find((p) => p.device_id === peerId) ?? trustedPeers.find((t) => t.device_id === peerId);
+    const pair: SyncPairConfig = {
+      id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      local_dir: newSyncDir.trim(),
+      peer_id: peerId,
+      peer_name:
+        (peerObj && "alias" in peerObj && peerObj.alias) || peerObj?.device_name || peerId,
+      enabled: true,
+      ignore_patterns: newSyncIgnores
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean),
+    };
+    setSaving(true);
+    try {
+      await onUpdateSettings({
+        ...settings,
+        sync_pairs: [...(settings.sync_pairs ?? []), pair],
+      });
+      setNewSyncDir("");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function toggleSyncPair(pairId: string) {
+    setSaving(true);
+    try {
+      await onUpdateSettings({
+        ...settings,
+        sync_pairs: (settings.sync_pairs ?? []).map((p) =>
+          p.id === pairId ? { ...p, enabled: !p.enabled } : p,
+        ),
+      });
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function removeSyncPair(pairId: string) {
+    setSaving(true);
+    try {
+      await onUpdateSettings({
+        ...settings,
+        sync_pairs: (settings.sync_pairs ?? []).filter((p) => p.id !== pairId),
+      });
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleRunBenchmark() {
+    if (!effectiveBenchPeerId || benchRunning) return;
+    setBenchRunning(true);
+    setBenchError(null);
+    try {
+      const report = await onRunLanBenchmark(effectiveBenchPeerId, benchSizeMb);
+      setBenchReport(report);
+    } catch (err) {
+      setBenchError(String(err));
+    } finally {
+      setBenchRunning(false);
+    }
+  }
 
   async function toggle(key: BoolSettingKey) {
     setSaving(true);
@@ -305,6 +478,224 @@ export function SettingsView({
             );
           })}
         </div>
+      </div>
+
+      {/* 2-Way Live Folder Sync */}
+      <div className="glass-panel rounded-2xl p-5">
+        <div className="flex items-center gap-2">
+          <FolderSync className="h-4 w-4 text-[#00D4FF]" />
+          <h3 className="text-sm font-semibold text-white">
+            Đồng bộ thư mục 2 chiều (Live Folder Sync)
+          </h3>
+        </div>
+        <p className="mt-0.5 text-xs text-slate-400">
+          Ghép cặp thư mục giữa 2 máy tin cậy: tự đối chiếu BLAKE3 mỗi 3 giây, bỏ qua tệp tạm/git và
+          chống lặp vòng (echo suppression). Hãy tạo cặp cùng ID hoặc chọn cùng thư mục ở cả 2 máy.
+        </p>
+
+        <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-12">
+          <div className="flex gap-1.5 sm:col-span-5">
+            <input
+              type="text"
+              value={newSyncDir}
+              onChange={(e) => setNewSyncDir(e.target.value)}
+              placeholder="Đường dẫn thư mục cục bộ..."
+              className="min-w-0 flex-1 rounded-xl border border-slate-700/80 bg-[#060911] px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-500 focus:border-[#00D4FF] focus:outline-none"
+            />
+            <button
+              type="button"
+              onClick={() => void pickSyncFolder()}
+              className="cursor-pointer rounded-xl bg-slate-800 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700"
+            >
+              Chọn
+            </button>
+          </div>
+          <select
+            value={newSyncPeerId || onlinePeers[0]?.device_id || trustedPeers[0]?.device_id || ""}
+            onChange={(e) => setNewSyncPeerId(e.target.value)}
+            className="rounded-xl border border-slate-700/80 bg-[#060911] px-3 py-2 text-xs text-slate-100 focus:border-[#00D4FF] focus:outline-none sm:col-span-3"
+          >
+            {onlinePeers.length === 0 && trustedPeers.length === 0 ? (
+              <option value="">Chưa có thiết bị</option>
+            ) : (
+              [...onlinePeers, ...trustedPeers.filter((t) => !onlinePeers.some((o) => o.device_id === t.device_id))].map(
+                (p) => (
+                  <option key={p.device_id} value={p.device_id}>
+                    {p.alias || p.device_name}
+                  </option>
+                ),
+              )
+            )}
+          </select>
+          <input
+            type="text"
+            value={newSyncIgnores}
+            onChange={(e) => setNewSyncIgnores(e.target.value)}
+            placeholder="Loại trừ: .git, node_modules..."
+            className="rounded-xl border border-slate-700/80 bg-[#060911] px-3 py-2 font-mono text-[11px] text-slate-300 focus:border-[#00D4FF] focus:outline-none sm:col-span-2"
+          />
+          <button
+            type="button"
+            disabled={saving || !newSyncDir.trim() || (!newSyncPeerId && onlinePeers.length === 0 && trustedPeers.length === 0)}
+            onClick={() => void addSyncPair()}
+            className="inline-flex cursor-pointer items-center justify-center gap-1 rounded-xl bg-gradient-to-r from-[#00D4FF] to-[#2563EB] px-3 py-2 text-xs font-semibold text-slate-950 transition hover:brightness-110 disabled:opacity-40 sm:col-span-2"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            Thêm cặp
+          </button>
+        </div>
+
+        {(settings.sync_pairs ?? []).length > 0 && (
+          <div className="mt-3 space-y-2">
+            {(settings.sync_pairs ?? []).map((pair) => (
+              <div
+                key={pair.id}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-[#060911]/85 px-3.5 py-2.5 text-xs"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2">
+                    <span className="font-semibold text-white">{pair.peer_name}</span>
+                    <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-cyan-300">
+                      ID: {pair.id}
+                    </span>
+                  </div>
+                  <p className="truncate font-mono text-[11px] text-slate-400">{pair.local_dir}</p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={!pair.enabled || syncingPairId === pair.id}
+                    onClick={async () => {
+                      setSyncingPairId(pair.id);
+                      try {
+                        await onTriggerFolderSync(pair.id);
+                      } finally {
+                        setSyncingPairId(null);
+                      }
+                    }}
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-cyan-500/15 px-2.5 py-1 text-[11px] font-medium text-cyan-300 hover:bg-cyan-500/25 disabled:opacity-40"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${syncingPairId === pair.id ? "animate-spin" : ""}`} />
+                    Đồng bộ ngay
+                  </button>
+                  <SwitchButton
+                    checked={pair.enabled}
+                    disabled={saving}
+                    onChange={() => void toggleSyncPair(pair.id)}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void removeSyncPair(pair.id)}
+                    className="cursor-pointer rounded-lg p-1.5 text-slate-400 hover:bg-rose-500/20 hover:text-rose-300"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* LAN Throughput & Latency Benchmark */}
+      <div className="glass-panel rounded-2xl p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2">
+              <Activity className="h-4 w-4 text-[#00D4FF]" />
+              <h3 className="text-sm font-semibold text-white">
+                Chẩn đoán &amp; Đo tốc độ mạng LAN (LAN Benchmark)
+              </h3>
+            </div>
+            <p className="mt-0.5 text-xs text-slate-400">
+              Bắn dữ liệu trực tiếp từ RAM qua 4 kênh TCP AES-256-GCM (không ghi ổ đĩa) để đo độ
+              trễ RTT và phát hiện nghẽn Wi-Fi/cáp LAN.
+            </p>
+          </div>
+        </div>
+
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          <select
+            value={effectiveBenchPeerId}
+            onChange={(e) => setBenchPeerId(e.target.value)}
+            className="min-w-[180px] flex-1 rounded-xl border border-slate-700/80 bg-[#060911] px-3 py-2 text-xs text-slate-100 focus:border-[#00D4FF] focus:outline-none"
+          >
+            {onlinePeers.length === 0 ? (
+              <option value="">Chưa có thiết bị trực tuyến</option>
+            ) : (
+              onlinePeers.map((p) => (
+                <option key={p.device_id} value={p.device_id}>
+                  {p.alias || p.device_name} ({p.ip})
+                </option>
+              ))
+            )}
+          </select>
+
+          <select
+            value={benchSizeMb}
+            onChange={(e) => setBenchSizeMb(Number(e.target.value))}
+            className="rounded-xl border border-slate-700/80 bg-[#060911] px-3 py-2 text-xs text-slate-100 focus:border-[#00D4FF] focus:outline-none"
+          >
+            <option value={64}>64 MB (Nhanh)</option>
+            <option value={128}>128 MB (Chuẩn)</option>
+            <option value={256}>256 MB (Chuyên sâu)</option>
+          </select>
+
+          <button
+            type="button"
+            disabled={!effectiveBenchPeerId || benchRunning}
+            onClick={() => void handleRunBenchmark()}
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#00D4FF] to-[#2563EB] px-4 py-2 text-xs font-semibold text-slate-950 transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            <Activity className={`h-3.5 w-3.5 ${benchRunning ? "animate-pulse" : ""}`} />
+            {benchRunning ? "Đang đo tốc độ..." : "Đo tốc độ LAN"}
+          </button>
+        </div>
+
+        {benchError && (
+          <p className="mt-2 text-xs text-rose-400">Lỗi đo tốc độ: {benchError}</p>
+        )}
+
+        {benchReport && (
+          <div className="mt-3 rounded-xl border border-cyan-500/25 bg-[#060911]/90 p-3.5 text-xs">
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+              <div>
+                <p className="text-[10px] text-slate-500 uppercase">Tốc độ thực tế</p>
+                <p className="font-mono text-base font-bold text-[#00D4FF]">
+                  {benchReport.throughput_mb_s.toFixed(1)} MB/s
+                </p>
+                <p className="font-mono text-[10px] text-slate-400">
+                  {benchReport.throughput_mbps.toFixed(0)} Mbps
+                </p>
+              </div>
+              <div>
+                <p className="text-[10px] text-slate-500 uppercase">Độ trễ RTT</p>
+                <p className="font-mono text-base font-bold text-emerald-300">
+                  {benchReport.latency_ms.toFixed(2)} ms
+                </p>
+                <p className="font-mono text-[10px] text-slate-400">
+                  Jitter ±{benchReport.jitter_ms.toFixed(2)} ms
+                </p>
+              </div>
+              <div>
+                <p className="text-[10px] text-slate-500 uppercase">Dữ liệu &amp; Luồng</p>
+                <p className="font-mono text-sm font-semibold text-white">
+                  {formatBytes(benchReport.bytes_sent)}
+                </p>
+                <p className="font-mono text-[10px] text-slate-400">
+                  {benchReport.streams_used} luồng E2EE • {benchReport.duration_ms} ms
+                </p>
+              </div>
+              <div>
+                <p className="text-[10px] text-slate-500 uppercase">Thiết bị đích</p>
+                <p className="truncate font-semibold text-white">{benchReport.peer_name}</p>
+              </div>
+            </div>
+            <p className="mt-2.5 border-t border-slate-800/80 pt-2 text-[11px] text-cyan-200">
+              {benchReport.diagnosis}
+            </p>
+          </div>
+        )}
       </div>
 
       {/* GitHub Releases Auto-Update */}
@@ -655,34 +1046,155 @@ export function SettingsView({
                 Sidebar.
               </p>
             ) : (
-              <div className="space-y-1.5">
-                {trustedPeers.map((tp) => (
-                  <div
-                    key={tp.device_id}
-                    className="flex items-center justify-between gap-2 rounded-lg border border-slate-800/90 bg-[#060911] px-3 py-2 text-xs"
-                  >
-                    <div className="min-w-0">
-                      <p className="truncate font-semibold text-white">
-                        {tp.device_name}{" "}
-                        <span className="font-mono text-[10px] text-cyan-300">
-                          ({tp.device_id})
-                        </span>
-                      </p>
-                      <p className="truncate font-mono text-[10px] text-slate-500">
-                        Ed25519: {tp.identity_pubkey_hex.slice(0, 24)}… • Ghim lúc{" "}
-                        {formatTimestamp(tp.paired_at)}
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => void onRemoveTrustedPeer(tp.device_id)}
-                      className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg bg-rose-500/12 px-2.5 py-1 text-[11px] font-medium text-rose-300 hover:bg-rose-500/22"
+              <div className="space-y-2">
+                {trustedPeers.map((tp) => {
+                  const isEditing = editingPeerId === tp.device_id;
+                  return (
+                    <div
+                      key={tp.device_id}
+                      className="rounded-xl border border-slate-800/90 bg-[#060911] px-3 py-2.5 text-xs"
                     >
-                      <Trash2 className="h-3 w-3" />
-                      Xóa khóa
-                    </button>
-                  </div>
-                ))}
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5">
+                            {tp.pinned && <Pin className="h-3 w-3 shrink-0 text-[#00D4FF]" />}
+                            <p className="truncate font-semibold text-white">
+                              {tp.alias || tp.device_name}{" "}
+                              {tp.alias && (
+                                <span className="text-[10px] font-normal text-slate-400">
+                                  ({tp.device_name})
+                                </span>
+                              )}{" "}
+                              <span className="font-mono text-[10px] text-cyan-300">
+                                ({tp.device_id})
+                              </span>
+                            </p>
+                          </div>
+                          <p className="truncate font-mono text-[10px] text-slate-500">
+                            Ed25519: {tp.identity_pubkey_hex.slice(0, 24)}… • Ghim lúc{" "}
+                            {formatTimestamp(tp.paired_at)}
+                            {tp.custom_download_dir ? ` • Lưu riêng: ${tp.custom_download_dir}` : ""}
+                          </p>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => openRuleEditor(tp)}
+                            className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-slate-800 px-2.5 py-1 text-[11px] font-medium text-cyan-200 hover:bg-slate-700"
+                          >
+                            {isEditing ? (
+                              <ChevronUp className="h-3 w-3" />
+                            ) : (
+                              <ChevronDown className="h-3 w-3" />
+                            )}
+                            Quy tắc
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void onRemoveTrustedPeer(tp.device_id)}
+                            className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-rose-500/12 px-2.5 py-1 text-[11px] font-medium text-rose-300 hover:bg-rose-500/22"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                            Xóa khóa
+                          </button>
+                        </div>
+                      </div>
+
+                      {isEditing && (
+                        <div className="mt-3 space-y-2.5 border-t border-slate-800/80 pt-3">
+                          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                            <div>
+                              <label className="mb-1 block text-[10px] text-slate-400">
+                                Biệt danh hiển thị
+                              </label>
+                              <input
+                                type="text"
+                                value={ruleAlias}
+                                onChange={(e) => setRuleAlias(e.target.value)}
+                                placeholder={tp.device_name}
+                                className="w-full rounded-lg border border-slate-700/80 bg-[#0B101D] px-2.5 py-1.5 text-xs text-white focus:border-[#00D4FF] focus:outline-none"
+                              />
+                            </div>
+                            <div>
+                              <label className="mb-1 block text-[10px] text-slate-400">
+                                Chế độ tự động nhận
+                              </label>
+                              <select
+                                value={ruleAutoAccept}
+                                onChange={(e) =>
+                                  setRuleAutoAccept(e.target.value as "default" | "always" | "ask")
+                                }
+                                className="w-full rounded-lg border border-slate-700/80 bg-[#0B101D] px-2.5 py-1.5 text-xs text-white focus:border-[#00D4FF] focus:outline-none"
+                              >
+                                <option value="default">Theo cài đặt chung</option>
+                                <option value="always">Luôn tự động nhận</option>
+                                <option value="ask">Luôn hỏi xác nhận</option>
+                              </select>
+                            </div>
+                          </div>
+
+                          <div>
+                            <label className="mb-1 block text-[10px] text-slate-400">
+                              Thư mục lưu tệp riêng cho thiết bị này
+                            </label>
+                            <div className="flex gap-1.5">
+                              <input
+                                type="text"
+                                value={ruleDir}
+                                onChange={(e) => setRuleDir(e.target.value)}
+                                placeholder="Để trống = dùng thư mục mặc định"
+                                className="min-w-0 flex-1 rounded-lg border border-slate-700/80 bg-[#0B101D] px-2.5 py-1.5 font-mono text-[11px] text-slate-200 focus:border-[#00D4FF] focus:outline-none"
+                              />
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  const picked = await open({
+                                    directory: true,
+                                    multiple: false,
+                                    title: `Chọn thư mục lưu riêng cho ${tp.device_name}`,
+                                  });
+                                  if (picked && typeof picked === "string") setRuleDir(picked);
+                                }}
+                                className="cursor-pointer rounded-lg bg-cyan-500/15 px-2.5 py-1.5 text-[11px] font-semibold text-cyan-300 hover:bg-cyan-500/25"
+                              >
+                                Chọn thư mục
+                              </button>
+                              {ruleDir && (
+                                <button
+                                  type="button"
+                                  onClick={() => setRuleDir("")}
+                                  className="cursor-pointer rounded-lg bg-slate-800 px-2.5 py-1.5 text-[11px] text-slate-300 hover:bg-slate-700"
+                                >
+                                  Mặc định
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-200">
+                              <input
+                                type="checkbox"
+                                checked={rulePinned}
+                                onChange={(e) => setRulePinned(e.target.checked)}
+                                className="h-3.5 w-3.5 accent-[#00D4FF]"
+                              />
+                              Ghim thiết bị lên đầu danh sách Sidebar
+                            </label>
+                            <button
+                              type="button"
+                              disabled={saving}
+                              onClick={() => void saveRuleEditor(tp.device_id)}
+                              className="cursor-pointer rounded-lg bg-gradient-to-r from-[#00D4FF] to-[#2563EB] px-3 py-1.5 text-xs font-semibold text-slate-950 transition hover:brightness-110"
+                            >
+                              Lưu quy tắc
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>

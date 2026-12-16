@@ -1,21 +1,23 @@
 mod commands;
 mod github_update;
 mod state;
+mod sync_worker;
 mod web_drop;
 
+use base64::Engine as _;
 use core_transfer::engine::{EngineConfig, TransferDirection, TransferEngine, TransferEvent};
 use platform_bridge::PlatformProvider;
 use serde::Serialize;
 use state::{
     clipboard_payload_hash, encode_rgba_to_png, new_platform, read_clipboard_payload,
-    write_clipboard_payload, AppState, ClipboardRingBuffer, HotDropTracker,
+    write_clipboard_payload, AppState, ClipboardRingBuffer, HotDropTracker, PendingSnipImage,
 };
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 use tauri_plugin_notification::NotificationExt;
 
@@ -117,7 +119,7 @@ pub fn seed_clipboard_hash(state: &AppState) {
     });
 }
 
-async fn broadcast_clipboard_hotkey(
+pub(crate) async fn broadcast_clipboard_hotkey(
     handle: &AppHandle,
     state: &AppState,
     target_ids: &[String],
@@ -186,6 +188,65 @@ async fn broadcast_clipboard_hotkey(
             serde_json::json!({ "kind": "error", "text": msg }),
         );
     }
+}
+
+pub fn open_region_snipper(app: &AppHandle) {
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let Some(state) = handle.try_state::<AppState>() else {
+            return;
+        };
+        let platform = state.platform.clone();
+        let cap = tokio::task::spawn_blocking(move || -> Result<(u32, u32, Vec<u8>, String), String> {
+            let (w, h, rgba) = platform
+                .capture_primary_screen_rgba()
+                .map_err(|e| e.to_string())?;
+            let png_bytes = encode_rgba_to_png(w, h, &rgba)?;
+            let png_base64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+            Ok((w, h, rgba, png_base64))
+        })
+        .await;
+
+        let (w, h, rgba, png_base64) = match cap {
+            Ok(Ok(data)) => data,
+            Ok(Err(err)) => {
+                send_desktop_notification(&handle, "LjruiDrop (Ctrl+Shift+S)", &err, false);
+                let _ = handle.emit(
+                    "ljruidrop://hotkey-notice",
+                    serde_json::json!({ "kind": "error", "text": err }),
+                );
+                return;
+            }
+            Err(_) => return,
+        };
+
+        *state.pending_snip_rgba.lock().unwrap() = Some((w, h, rgba));
+        *state.pending_snip.lock().unwrap() = Some(PendingSnipImage {
+            width: w,
+            height: h,
+            png_base64,
+        });
+
+        if let Some(win) = handle.get_webview_window("snipper") {
+            let _ = win.show();
+            let _ = win.set_focus();
+            let _ = handle.emit("ljruidrop://snipper-ready", ());
+        } else if let Err(err) = WebviewWindowBuilder::new(
+            &handle,
+            "snipper",
+            WebviewUrl::App("index.html?mode=snipper".into()),
+        )
+        .title("LjruiDrop Region Snipper")
+        .fullscreen(true)
+        .decorations(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .resizable(false)
+        .build()
+        {
+            tracing::warn!("Could not open snipper window: {}", err);
+        }
+    });
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -259,68 +320,7 @@ pub fn run() {
                             broadcast_clipboard_hotkey(&handle, &state, &target_ids, mime, data, "Clipboard").await;
                         });
                     } else if shortcut == &shortcut_screenshot {
-                        let handle = app.clone();
-                        tauri::async_runtime::spawn(async move {
-                            let Some(state) = handle.try_state::<AppState>() else {
-                                return;
-                            };
-                            let target_ids = state.resolve_target_peer_ids();
-                            if target_ids.is_empty() {
-                                send_desktop_notification(
-                                    &handle,
-                                    "LjruiDrop (Ctrl+Shift+S)",
-                                    "Không có thiết bị nào đang trực tuyến trong LAN.",
-                                    false,
-                                );
-                                let _ = handle.emit(
-                                    "ljruidrop://hotkey-notice",
-                                    serde_json::json!({
-                                        "kind": "error",
-                                        "text": "Ctrl+Shift+S: Không có thiết bị nào đang trực tuyến."
-                                    }),
-                                );
-                                return;
-                            }
-
-                            let platform = state.platform.clone();
-                            let cap_res = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
-                                let (w, h, rgba) = platform
-                                    .capture_primary_screen_rgba()
-                                    .map_err(|e| e.to_string())?;
-                                let png_bytes = encode_rgba_to_png(w, h, &rgba)?;
-                                let _ = write_clipboard_payload("image/png", &png_bytes);
-                                Ok(png_bytes)
-                            })
-                            .await;
-
-                            let png_bytes = match cap_res {
-                                Ok(Ok(bytes)) => bytes,
-                                Ok(Err(err)) => {
-                                    send_desktop_notification(
-                                        &handle,
-                                        "LjruiDrop (Ctrl+Shift+S)",
-                                        &err,
-                                        false,
-                                    );
-                                    let _ = handle.emit(
-                                        "ljruidrop://hotkey-notice",
-                                        serde_json::json!({ "kind": "error", "text": err }),
-                                    );
-                                    return;
-                                }
-                                Err(_) => return,
-                            };
-
-                            broadcast_clipboard_hotkey(
-                                &handle,
-                                &state,
-                                &target_ids,
-                                "image/png".to_string(),
-                                png_bytes,
-                                "Ảnh chụp màn hình",
-                            )
-                            .await;
-                        });
+                        open_region_snipper(app);
                     }
                 })
                 .build(),
@@ -363,6 +363,12 @@ pub fn run() {
                 let _ = std::fs::create_dir_all(&settings.hot_drop_dir);
             }
 
+            let sync_runtime = Arc::new(sync_worker::SyncRuntime::new(
+                settings.sync_pairs.clone(),
+                engine.clone(),
+            ));
+            engine.set_sync_handler(sync_runtime.clone());
+
             let app_state = AppState {
                 platform,
                 app_data_dir,
@@ -376,6 +382,9 @@ pub fn run() {
                 selected_peer_id: RwLock::new(None),
                 selected_target_ids: RwLock::new(Vec::new()),
                 web_drop: tokio::sync::Mutex::new(None),
+                pending_snip: Mutex::new(None),
+                pending_snip_rgba: Mutex::new(None),
+                sync_runtime: sync_runtime.clone(),
             };
             if settings.live_clipboard_sync {
                 seed_clipboard_hash(&app_state);
@@ -649,6 +658,16 @@ pub fn run() {
                 }
             });
 
+            // Live Folder Sync background scanner (3s interval)
+            let sync_rt = sync_runtime;
+            tauri::async_runtime::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_secs(3));
+                loop {
+                    ticker.tick().await;
+                    let _ = sync_rt.run_scan(None, false).await;
+                }
+            });
+
             // Bridge core-transfer events to the Tauri frontend + system clipboard + native toast
             let handle = app.handle().clone();
             let mut rx = engine.subscribe();
@@ -808,6 +827,22 @@ pub fn run() {
                                 },
                             );
                         }
+                        TransferEvent::SyncFileReceived {
+                            pair_id,
+                            peer_id,
+                            rel_path,
+                            saved_path,
+                        } => {
+                            let _ = handle.emit(
+                                "ljruidrop://sync-file-received",
+                                serde_json::json!({
+                                    "pair_id": pair_id,
+                                    "peer_id": peer_id,
+                                    "rel_path": rel_path,
+                                    "saved_path": saved_path,
+                                }),
+                            );
+                        }
                         TransferEvent::TransferHistoryRecorded(item) => {
                             let notify_body = if item.direction == TransferDirection::Receive
                                 && !item.is_clipboard
@@ -835,8 +870,10 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                let _ = window.hide();
+                if window.label() == "main" {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -869,6 +906,7 @@ pub fn run() {
             commands::get_trusted_peers,
             commands::trust_peer_direct,
             commands::remove_trusted_peer,
+            commands::update_trusted_peer_rules,
             commands::open_download_folder,
             commands::open_file,
             commands::get_image_thumbnail,
@@ -896,6 +934,12 @@ pub fn run() {
             commands::push_self_update,
             commands::apply_staged_update,
             commands::get_app_version,
+            commands::start_region_snip,
+            commands::get_pending_snip,
+            commands::submit_region_snip,
+            commands::cancel_region_snip,
+            commands::trigger_folder_sync_now,
+            commands::run_lan_benchmark,
         ])
         .run(tauri::generate_context!())
         .expect("error while running LjruiDrop");

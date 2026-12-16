@@ -14,6 +14,14 @@ pub struct TrustedPeer {
     pub device_name: String,
     pub identity_pubkey_hex: String,
     pub paired_at: u64,
+    #[serde(default)]
+    pub alias: Option<String>,
+    #[serde(default)]
+    pub custom_download_dir: Option<String>,
+    #[serde(default)]
+    pub auto_accept_override: Option<bool>,
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -66,22 +74,56 @@ impl TrustedPeerStore {
         self.peers.read().unwrap().values().cloned().collect()
     }
 
+    pub fn get_peer(&self, device_id: &str) -> Option<TrustedPeer> {
+        self.peers.read().unwrap().get(device_id).cloned()
+    }
+
     pub fn trust_peer(&self, device_id: String, device_name: String, identity_pubkey_hex: String) {
         let paired_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let peer = TrustedPeer {
-            device_id: device_id.clone(),
-            device_name,
-            identity_pubkey_hex,
-            paired_at,
-        };
         {
             let mut guard = self.peers.write().unwrap();
+            let existing = guard.get(&device_id).cloned();
+            let peer = TrustedPeer {
+                device_id: device_id.clone(),
+                device_name,
+                identity_pubkey_hex,
+                paired_at,
+                alias: existing.as_ref().and_then(|p| p.alias.clone()),
+                custom_download_dir: existing.as_ref().and_then(|p| p.custom_download_dir.clone()),
+                auto_accept_override: existing.as_ref().and_then(|p| p.auto_accept_override),
+                pinned: existing.map(|p| p.pinned).unwrap_or(false),
+            };
             guard.insert(device_id, peer);
         }
         self.persist();
+    }
+
+    pub fn update_peer_rules(
+        &self,
+        device_id: &str,
+        alias: Option<String>,
+        custom_download_dir: Option<String>,
+        auto_accept_override: Option<bool>,
+        pinned: bool,
+    ) -> Result<TrustedPeer, String> {
+        let updated = {
+            let mut guard = self.peers.write().unwrap();
+            let Some(peer) = guard.get_mut(device_id) else {
+                return Err("Thiết bị chưa nằm trong danh sách tin cậy".to_string());
+            };
+            peer.alias = alias.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            peer.custom_download_dir = custom_download_dir
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            peer.auto_accept_override = auto_accept_override;
+            peer.pinned = pinned;
+            peer.clone()
+        };
+        self.persist();
+        Ok(updated)
     }
 
     pub fn remove_peer(&self, device_id: &str) {

@@ -27,6 +27,7 @@ import {
   Plug,
   QrCode,
   RefreshCw,
+  Scissors,
   Send,
   Settings,
   Shield,
@@ -61,6 +62,7 @@ import {
   type GithubUpdateProgress,
   type IncomingOfferEvent,
   type IncompleteTransferInfo,
+  type LanBenchmarkReport,
   type LanLinkInfo,
   type LicenseStatus,
   type PeerInfo,
@@ -78,7 +80,7 @@ const MAX_SPARKLINE_SAMPLES = 24;
 
 export default function App() {
   const [license, setLicense] = useState<LicenseStatus | null>(null);
-  const [appVersion, setAppVersion] = useState("1.5.0");
+  const [appVersion, setAppVersion] = useState("1.6.0");
   const [deviceInfo, setDeviceInfo] = useState<DeviceInfo | null>(null);
   const [peers, setPeers] = useState<PeerInfo[]>([]);
   const [selectedPeerIds, setSelectedPeerIds] = useState<string[]>([]);
@@ -407,6 +409,14 @@ export default function App() {
           setFirewallReady(e.payload);
         }),
       );
+      unsubs.push(
+        await listen<{ pair_id: string; rel_path: string }>(
+          "ljruidrop://sync-file-received",
+          (e) => {
+            showToast(`Live Sync: Đã cập nhật ${e.payload.rel_path}`);
+          },
+        ),
+      );
 
       // Native OS drag-drop (OS paths directly; never reads gigabyte files into JS RAM)
       const unlistenDrop = await getCurrentWebview().onDragDropEvent(async (event) => {
@@ -638,6 +648,60 @@ export default function App() {
       showToast("Đã gỡ khóa Ed25519 khỏi danh sách tin cậy");
     } catch (err) {
       showToast(`Không thể gỡ khóa: ${String(err)}`, "error");
+    }
+  }
+
+  async function handleUpdateTrustedPeerRules(
+    deviceId: string,
+    alias: string | null,
+    customDownloadDir: string | null,
+    autoAcceptOverride: boolean | null,
+    pinned: boolean,
+  ) {
+    try {
+      const list = await invoke<TrustedPeer[]>("update_trusted_peer_rules", {
+        deviceId,
+        alias,
+        customDownloadDir,
+        autoAcceptOverride,
+        pinned,
+      });
+      setTrustedPeers(list);
+      showToast("Đã lưu quy tắc riêng cho thiết bị");
+    } catch (err) {
+      showToast(`Không thể lưu quy tắc: ${String(err)}`, "error");
+    }
+  }
+
+  async function handleTriggerFolderSync(pairId?: string) {
+    try {
+      const count = await invoke<number>("trigger_folder_sync_now", { pairId: pairId ?? null });
+      showToast(
+        count > 0
+          ? `Live Sync: Đang đẩy ${count} tệp thay đổi...`
+          : "Thư mục đã đồng bộ mới nhất",
+      );
+    } catch (err) {
+      showToast(`Lỗi đồng bộ thư mục: ${String(err)}`, "error");
+    }
+  }
+
+  async function handleRunLanBenchmark(
+    peerId: string,
+    sizeMb: number,
+  ): Promise<LanBenchmarkReport> {
+    return await invoke<LanBenchmarkReport>("run_lan_benchmark", {
+      peerId,
+      sizeMb,
+      streams: 4,
+    });
+  }
+
+  async function handleStartRegionSnip() {
+    try {
+      await invoke("start_region_snip");
+    } catch (err) {
+      showToast(`Không thể mở trình cắt màn hình: ${String(err)}`, "error");
     }
   }
 
@@ -1142,9 +1206,14 @@ export default function App() {
                           />
                         </div>
                         <div className="min-w-0">
-                          <p className="truncate text-sm font-semibold text-white">
-                            {peer.device_name}
-                          </p>
+                          <div className="flex items-center gap-1">
+                            {peer.pinned && (
+                              <Pin className="h-3 w-3 shrink-0 text-[#00D4FF]" />
+                            )}
+                            <p className="truncate text-sm font-semibold text-white">
+                              {peer.alias || peer.device_name}
+                            </p>
+                          </div>
                           <p className="font-mono text-[11px] text-slate-400">
                             {peer.ip}:{peer.tcp_port}
                           </p>
@@ -1385,6 +1454,14 @@ export default function App() {
                       <Clipboard className="h-4 w-4" />
                       Gửi Clipboard ngay
                     </button>
+                    <button
+                      onClick={() => void handleStartRegionSnip()}
+                      className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-violet-500/35 bg-violet-500/12 px-4 py-2 text-xs font-medium text-violet-200 transition hover:bg-violet-500/22"
+                      title="Chụp & cắt vùng màn hình (Ctrl+Shift+S)"
+                    >
+                      <Scissors className="h-4 w-4" />
+                      Chụp vùng màn hình
+                    </button>
                   </div>
                 </div>
 
@@ -1621,6 +1698,7 @@ export default function App() {
                 networkFingerprint={license?.network_fingerprint ?? "—"}
                 firewallReady={firewallReady}
                 firewallBusy={firewallBusy}
+                peers={peers}
                 selectedPeers={selectedPeers}
                 trustedPeers={trustedPeers}
                 pushingUpdate={pushingUpdate}
@@ -1635,6 +1713,9 @@ export default function App() {
                 onEnsureFirewall={handleEnsureFirewall}
                 onUpdateSettings={handleUpdateSettings}
                 onRemoveTrustedPeer={handleRemoveTrustedPeer}
+                onUpdateTrustedPeerRules={handleUpdateTrustedPeerRules}
+                onTriggerFolderSync={handleTriggerFolderSync}
+                onRunLanBenchmark={handleRunLanBenchmark}
                 onOpenDownloadFolder={handleOpenFolder}
                 onOpenExternalUrl={handleOpenExternalUrl}
               />

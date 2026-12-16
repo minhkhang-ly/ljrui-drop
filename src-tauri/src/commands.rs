@@ -2,22 +2,25 @@ use crate::github_update::{
     check_latest_release, download_and_verify_update, GithubUpdateInfo,
 };
 use crate::state::{
-    clipboard_payload_hash, read_clipboard_payload, write_clipboard_payload, AppSettings, AppState,
-    ClipboardHistoryItemDto, DeviceInfo, LicenseStatus,
+    clipboard_payload_hash, crop_rgba_region, read_clipboard_payload, write_clipboard_payload,
+    AppSettings, AppState, ClipboardHistoryItemDto, DeviceInfo, LicenseStatus, PendingSnipImage,
 };
 use crate::web_drop::{
     load_remembered_devices, revoke_remembered_browser, start_web_drop_server,
     WebDropDeviceRequest, WebDropFile, WebDropRememberedDevice, WebDropSessionInfo,
     DEFAULT_WEB_DROP_PORT, WEB_DROP_TTL_SECS,
 };
-use crate::{seed_clipboard_hash, send_desktop_notification, show_main_window, AppUpdateReadyPayload};
+use crate::{
+    broadcast_clipboard_hotkey, open_region_snipper, seed_clipboard_hash,
+    send_desktop_notification, show_main_window, AppUpdateReadyPayload,
+};
 use base64::Engine as _;
 use core_crypto::license::verify_license;
 use core_crypto::{derive_room_psk, network_psk_fingerprint, sha256_file_hex};
 use core_transfer::discovery::{list_local_lan_ips, now_unix, PeerInfo};
 use core_transfer::engine::{
-    IncompleteTransferInfo, SecurityShieldStats, TransferDirection, TransferHistoryItem,
-    TransferStatus,
+    IncompleteTransferInfo, LanBenchmarkReport, SecurityShieldStats, TransferDirection,
+    TransferHistoryItem, TransferStatus,
 };
 use core_transfer::pairing::TrustedPeer;
 use platform_bridge::{LanLinkInfo, PlatformProvider};
@@ -128,6 +131,35 @@ pub fn trust_peer_direct(peer_id: String, state: State<'_, AppState>) -> Result<
 pub fn remove_trusted_peer(device_id: String, state: State<'_, AppState>) -> Vec<TrustedPeer> {
     state.engine.remove_trusted_peer(&device_id);
     state.engine.list_trusted_peers()
+}
+
+#[tauri::command]
+pub fn update_trusted_peer_rules(
+    device_id: String,
+    alias: Option<String>,
+    custom_download_dir: Option<String>,
+    auto_accept_override: Option<bool>,
+    pinned: bool,
+    state: State<'_, AppState>,
+) -> Result<Vec<TrustedPeer>, String> {
+    if let Some(ref dir) = custom_download_dir {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            fs::create_dir_all(trimmed)
+                .map_err(|e| format!("Thư mục lưu riêng không hợp lệ: {}", e))?;
+        }
+    }
+    state
+        .engine
+        .update_trusted_peer_rules(
+            &device_id,
+            alias,
+            custom_download_dir,
+            auto_accept_override,
+            pinned,
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(state.engine.list_trusted_peers())
 }
 
 #[tauri::command]
@@ -393,6 +425,12 @@ pub fn update_settings(
     }
 
     state.save_settings(&settings)?;
+    for pair in &settings.sync_pairs {
+        if pair.enabled && !pair.local_dir.trim().is_empty() {
+            let _ = fs::create_dir_all(&pair.local_dir);
+        }
+    }
+    state.sync_runtime.set_pairs(settings.sync_pairs.clone());
     *state.settings.write().unwrap() = settings.clone();
     let _ = app.emit("ljruidrop://settings-updated", settings.clone());
     Ok(settings)
@@ -597,6 +635,7 @@ pub async fn ensure_firewall(
 #[tauri::command]
 pub async fn start_web_drop(
     shared_paths: Vec<String>,
+    use_https: Option<bool>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<WebDropSessionInfo, String> {
@@ -707,6 +746,7 @@ pub async fn start_web_drop(
     let handle = start_web_drop_server(
         lan_ip,
         DEFAULT_WEB_DROP_PORT,
+        use_https.unwrap_or(false),
         state.app_data_dir.clone(),
         download_dir,
         organize_by_date,
@@ -955,4 +995,105 @@ pub async fn apply_staged_update(
         let _ = (current_exe, app);
         Err("Tự thay thế binary chỉ hỗ trợ trên Windows".to_string())
     }
+}
+
+#[tauri::command]
+pub fn start_region_snip(app: AppHandle) {
+    open_region_snipper(&app);
+}
+
+#[tauri::command]
+pub fn get_pending_snip(state: State<'_, AppState>) -> Option<PendingSnipImage> {
+    state.pending_snip.lock().unwrap().clone()
+}
+
+#[tauri::command]
+pub async fn submit_region_snip(
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let raw_opt = state.pending_snip_rgba.lock().unwrap().take();
+    *state.pending_snip.lock().unwrap() = None;
+    if let Some(win) = app.get_webview_window("snipper") {
+        let _ = win.close();
+    }
+
+    let Some((src_w, src_h, rgba)) = raw_opt else {
+        return Err("Không còn ảnh chụp tạm trong bộ nhớ".to_string());
+    };
+
+    let png_bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+        let png = crop_rgba_region(src_w, src_h, &rgba, x, y, width, height)?;
+        let _ = write_clipboard_payload("image/png", &png);
+        Ok(png)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let target_ids = state.resolve_target_peer_ids();
+    if target_ids.is_empty() {
+        *state.last_clipboard_hash.lock().unwrap() =
+            Some(clipboard_payload_hash("image/png", &png_bytes));
+        let updated_ring = state.clipboard_history.record(
+            "local",
+            None,
+            "image/png".to_string(),
+            png_bytes,
+        );
+        let _ = app.emit("ljruidrop://clipboard-history-updated", updated_ring);
+        let _ = app.emit(
+            "ljruidrop://hotkey-notice",
+            serde_json::json!({
+                "kind": "info",
+                "text": "Đã cắt ảnh vào Clipboard (chưa chọn thiết bị online để gửi)."
+            }),
+        );
+        return Ok(());
+    }
+
+    broadcast_clipboard_hotkey(
+        &app,
+        &state,
+        &target_ids,
+        "image/png".to_string(),
+        png_bytes,
+        "Ảnh cắt màn hình",
+    )
+    .await;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn cancel_region_snip(app: AppHandle, state: State<'_, AppState>) {
+    *state.pending_snip.lock().unwrap() = None;
+    *state.pending_snip_rgba.lock().unwrap() = None;
+    if let Some(win) = app.get_webview_window("snipper") {
+        let _ = win.close();
+    }
+}
+
+#[tauri::command]
+pub async fn trigger_folder_sync_now(
+    pair_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<usize, String> {
+    Ok(state.sync_runtime.run_scan(pair_id.as_deref(), true).await)
+}
+
+#[tauri::command]
+pub async fn run_lan_benchmark(
+    peer_id: String,
+    size_mb: Option<u64>,
+    streams: Option<u8>,
+    state: State<'_, AppState>,
+) -> Result<LanBenchmarkReport, String> {
+    state
+        .engine
+        .run_lan_benchmark(&peer_id, size_mb.unwrap_or(128), streams.unwrap_or(4))
+        .await
+        .map_err(|e| e.to_string())
 }

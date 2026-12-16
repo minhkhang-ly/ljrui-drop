@@ -29,6 +29,10 @@ pub struct PeerInfo {
     pub is_trusted: bool,
     pub last_seen: u64,
     pub online: bool,
+    #[serde(default)]
+    pub alias: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 #[derive(Clone)]
@@ -56,6 +60,7 @@ impl PeerRegistry {
             || self
                 .trusted
                 .is_trusted(&beacon.device_id, &beacon.identity_pubkey_hex);
+        let rule = self.trusted.get_peer(&beacon.device_id);
         let mut guard = self.peers.write().unwrap();
         guard.insert(
             beacon.device_id.clone(),
@@ -68,11 +73,17 @@ impl PeerRegistry {
                 is_trusted,
                 last_seen: now_unix,
                 online: true,
+                alias: rule.as_ref().and_then(|r| r.alias.clone()),
+                pinned: rule.map(|r| r.pinned).unwrap_or(false),
             },
         );
     }
 
-    pub fn register_direct(&self, peer: PeerInfo) {
+    pub fn register_direct(&self, mut peer: PeerInfo) {
+        if let Some(rule) = self.trusted.get_peer(&peer.device_id) {
+            peer.alias = rule.alias;
+            peer.pinned = rule.pinned;
+        }
         let mut guard = self.peers.write().unwrap();
         guard.insert(peer.device_id.clone(), peer);
     }
@@ -85,15 +96,27 @@ impl PeerRegistry {
                     .trusted
                     .is_trusted(&peer.device_id, &peer.identity_pubkey_hex);
             peer.online = now_unix.saturating_sub(peer.last_seen) <= PEER_OFFLINE_SECS;
+            if let Some(rule) = self.trusted.get_peer(&peer.device_id) {
+                peer.alias = rule.alias;
+                peer.pinned = rule.pinned;
+            } else {
+                peer.alias = None;
+                peer.pinned = false;
+            }
         }
         // Keep recently-seen or trusted peers visible; drop stale untrusted peers after 30s
         guard.retain(|_, p| p.online || p.is_trusted || now_unix.saturating_sub(p.last_seen) < 30);
         let mut list: Vec<PeerInfo> = guard.values().cloned().collect();
         list.sort_by(|a, b| {
-            b.online
-                .cmp(&a.online)
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| b.online.cmp(&a.online))
                 .then_with(|| b.is_trusted.cmp(&a.is_trusted))
-                .then_with(|| a.device_name.cmp(&b.device_name))
+                .then_with(|| {
+                    let na = a.alias.as_deref().unwrap_or(&a.device_name);
+                    let nb = b.alias.as_deref().unwrap_or(&b.device_name);
+                    na.cmp(nb)
+                })
         });
         list
     }

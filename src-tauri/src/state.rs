@@ -1,3 +1,4 @@
+use crate::sync_worker::SyncRuntime;
 use crate::web_drop::WebDropHandle;
 use arboard::{Clipboard, ImageData};
 use base64::Engine as _;
@@ -21,6 +22,37 @@ const MAX_CLIPBOARD_THUMB_BYTES: usize = 1024 * 1024; // 1 MB thumbnail cap for 
 
 fn default_true() -> bool {
     true
+}
+
+pub fn default_sync_ignores() -> Vec<String> {
+    vec![
+        ".git".to_string(),
+        "node_modules".to_string(),
+        "target".to_string(),
+        ".DS_Store".to_string(),
+        "Thumbs.db".to_string(),
+        "*.ljruidrop.part".to_string(),
+        "*.ljruipart".to_string(),
+        "*.tmp".to_string(),
+    ]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncPairConfig {
+    pub id: String,
+    pub local_dir: String,
+    pub peer_id: String,
+    pub peer_name: String,
+    pub enabled: bool,
+    #[serde(default = "default_sync_ignores")]
+    pub ignore_patterns: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PendingSnipImage {
+    pub width: u32,
+    pub height: u32,
+    pub png_base64: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,6 +81,8 @@ pub struct AppSettings {
     pub room_passphrase: String,
     #[serde(default)]
     pub strict_tofu: bool,
+    #[serde(default)]
+    pub sync_pairs: Vec<SyncPairConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -351,6 +385,9 @@ pub struct AppState {
     pub selected_peer_id: RwLock<Option<String>>,
     pub selected_target_ids: RwLock<Vec<String>>,
     pub web_drop: tokio::sync::Mutex<Option<WebDropHandle>>,
+    pub pending_snip: Mutex<Option<PendingSnipImage>>,
+    pub pending_snip_rgba: Mutex<Option<(u32, u32, Vec<u8>)>>,
+    pub sync_runtime: Arc<SyncRuntime>,
 }
 
 impl AppState {
@@ -404,6 +441,7 @@ impl AppState {
             onboarding_completed: false,
             room_passphrase: String::new(),
             strict_tofu: false,
+            sync_pairs: Vec::new(),
         }
     }
 
@@ -523,6 +561,34 @@ pub fn encode_rgba_to_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8
             .map_err(|e| format!("Lỗi ghi dữ liệu ảnh PNG: {}", e))?;
     }
     Ok(png_bytes)
+}
+
+/// Crops an `(x, y, width, height)` region from a raw RGBA8 buffer and encodes as PNG.
+pub fn crop_rgba_region(
+    src_w: u32,
+    src_h: u32,
+    rgba: &[u8],
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, String> {
+    if src_w == 0 || src_h == 0 || rgba.len() < (src_w as usize) * (src_h as usize) * 4 {
+        return Err("Ảnh chụp màn hình không hợp lệ".to_string());
+    }
+    let rx = x.min(src_w.saturating_sub(1));
+    let ry = y.min(src_h.saturating_sub(1));
+    let rw = width.max(1).min(src_w - rx);
+    let rh = height.max(1).min(src_h - ry);
+
+    let mut cropped = Vec::with_capacity((rw as usize) * (rh as usize) * 4);
+    let stride = (src_w as usize) * 4;
+    let row_bytes = (rw as usize) * 4;
+    for row in 0..rh {
+        let start = ((ry + row) as usize) * stride + (rx as usize) * 4;
+        cropped.extend_from_slice(&rgba[start..start + row_bytes]);
+    }
+    encode_rgba_to_png(rw, rh, &cropped)
 }
 
 /// Reads either an image (encoded as PNG) or UTF-8 text from the OS clipboard.
