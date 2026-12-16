@@ -1,0 +1,17 @@
+[package]
+name = "core-crypto"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+aes-gcm = "0.10"
+blake3 = { workspace = true }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+hex = { workspace = true }
+hmac = "0.12"
+rand = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.10"
+thiserror = { workspace = true }
+x25519-dalek = { version = "2", features = ["static_secrets"] }

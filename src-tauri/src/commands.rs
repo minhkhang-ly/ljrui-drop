@@ -1,0 +1,735 @@
+use crate::github_update::{
+    check_latest_release, download_and_verify_update, GithubUpdateInfo,
+};
+use crate::state::{
+    clipboard_payload_hash, read_clipboard_payload, write_clipboard_payload, AppSettings, AppState,
+    ClipboardHistoryItemDto, DeviceInfo, LicenseStatus,
+};
+use crate::web_drop::{
+    start_web_drop_server, WebDropDeviceRequest, WebDropFile, WebDropSessionInfo,
+    DEFAULT_WEB_DROP_PORT, WEB_DROP_TTL_SECS,
+};
+use crate::{seed_clipboard_hash, send_desktop_notification, show_main_window, AppUpdateReadyPayload};
+use base64::Engine as _;
+use core_crypto::license::verify_license;
+use core_crypto::sha256_file_hex;
+use core_transfer::discovery::{list_local_lan_ips, PeerInfo};
+use core_transfer::engine::{SecurityShieldStats, TransferHistoryItem};
+use platform_bridge::{LanLinkInfo, PlatformProvider};
+use std::fs;
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tauri::{AppHandle, Emitter, Manager, State};
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const MAX_THUMBNAIL_BYTES: u64 = 5 * 1024 * 1024; // 5 MB
+
+#[tauri::command]
+pub fn get_app_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+#[tauri::command]
+pub fn get_license_status(state: State<'_, AppState>) -> LicenseStatus {
+    state.check_license()
+}
+
+#[tauri::command]
+pub fn get_hwid(state: State<'_, AppState>) -> Result<String, String> {
+    state.platform.get_hwid().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_device_info(state: State<'_, AppState>) -> DeviceInfo {
+    let hwid = state
+        .platform
+        .get_hwid()
+        .unwrap_or_else(|_| "LD-UNAVAILABLE".to_string());
+    DeviceInfo {
+        device_id: state.engine.device_id(),
+        device_name: state.engine.device_name().to_string(),
+        tcp_port: state.engine.tcp_port(),
+        hwid,
+    }
+}
+
+#[tauri::command]
+pub fn get_security_shield_stats(state: State<'_, AppState>) -> SecurityShieldStats {
+    state.engine.security_shield_stats()
+}
+
+#[tauri::command]
+pub async fn get_lan_link_info(state: State<'_, AppState>) -> Result<Option<LanLinkInfo>, String> {
+    let platform = state.platform.clone();
+    tokio::task::spawn_blocking(move || platform.get_lan_link_info())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn import_license(path: String, state: State<'_, AppState>) -> Result<LicenseStatus, String> {
+    let raw = fs::read_to_string(&path)
+        .map_err(|e| format!("Không thể đọc file license '{}': {}", path, e))?;
+    let hwid = state.platform.get_hwid().map_err(|e| e.to_string())?;
+
+    verify_license(&raw, &hwid).map_err(|e| format!("License không hợp lệ: {}", e))?;
+
+    fs::create_dir_all(&state.app_data_dir).map_err(|e| e.to_string())?;
+    fs::write(state.license_path(), raw).map_err(|e| e.to_string())?;
+    Ok(state.check_license())
+}
+
+#[tauri::command]
+pub fn get_peers(state: State<'_, AppState>) -> Vec<PeerInfo> {
+    state.engine.list_peers()
+}
+
+#[tauri::command]
+pub fn set_selected_peer(peer_id: Option<String>, state: State<'_, AppState>) {
+    *state.selected_peer_id.write().unwrap() = peer_id;
+}
+
+#[tauri::command]
+pub async fn request_pairing(peer_id: String, state: State<'_, AppState>) -> Result<(), String> {
+    state
+        .engine
+        .request_pairing(&peer_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn confirm_pairing(
+    peer_id: String,
+    pin: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    state
+        .engine
+        .confirm_pairing(&peer_id, &pin)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn send_paths(
+    peer_id: String,
+    paths: Vec<String>,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let path_bufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+    state
+        .engine
+        .send_paths(&peer_id, path_bufs)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn send_clipboard(
+    peer_id: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let (mime, data) = tokio::task::spawn_blocking(read_clipboard_payload)
+        .await
+        .map_err(|e| e.to_string())??;
+    *state.last_clipboard_hash.lock().unwrap() = Some(clipboard_payload_hash(&mime, &data));
+
+    let peer_name = state
+        .engine
+        .list_peers()
+        .into_iter()
+        .find(|p| p.device_id == peer_id)
+        .map(|p| p.device_name);
+    let updated_ring =
+        state
+            .clipboard_history
+            .record("sent", peer_name, mime.clone(), data.clone());
+    let _ = app.emit("ljruidrop://clipboard-history-updated", updated_ring);
+
+    state
+        .engine
+        .send_clipboard(&peer_id, mime, data)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_clipboard_history(state: State<'_, AppState>) -> Vec<ClipboardHistoryItemDto> {
+    state.clipboard_history.list()
+}
+
+#[tauri::command]
+pub async fn restore_clipboard_history_item(
+    id: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let Some((mime, data)) = state.clipboard_history.get_payload(&id) else {
+        return Err("Mục Clipboard không còn trong RAM".to_string());
+    };
+    *state.last_clipboard_hash.lock().unwrap() = Some(clipboard_payload_hash(&mime, &data));
+    tokio::task::spawn_blocking(move || write_clipboard_payload(&mime, &data))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn resend_clipboard_history_item(
+    id: String,
+    peer_id: String,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let Some((mime, data)) = state.clipboard_history.get_payload(&id) else {
+        return Err("Mục Clipboard không còn trong RAM".to_string());
+    };
+    state
+        .engine
+        .send_clipboard(&peer_id, mime, data)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn clear_clipboard_history(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Vec<ClipboardHistoryItemDto> {
+    let empty = state.clipboard_history.clear();
+    let _ = app.emit("ljruidrop://clipboard-history-updated", empty.clone());
+    empty
+}
+
+#[tauri::command]
+pub async fn send_quick_text(
+    peer_id: String,
+    text: String,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    state
+        .engine
+        .send_quick_text(&peer_id, text)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return Err("Chỉ cho phép mở đường dẫn http:// hoặc https://".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("Đường dẫn chứa ký tự không hợp lệ".to_string());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", trimmed])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn respond_to_offer(
+    transfer_id: String,
+    accept: bool,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    Ok(state.engine.respond_to_offer(&transfer_id, accept).await)
+}
+
+#[tauri::command]
+pub async fn pause_transfer(
+    transfer_id: String,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    Ok(state.engine.pause_transfer(&transfer_id).await)
+}
+
+#[tauri::command]
+pub async fn resume_transfer(
+    transfer_id: String,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    Ok(state.engine.resume_transfer(&transfer_id).await)
+}
+
+#[tauri::command]
+pub async fn cancel_transfer(
+    transfer_id: String,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    Ok(state.engine.cancel_transfer(&transfer_id).await)
+}
+
+#[tauri::command]
+pub fn get_settings(state: State<'_, AppState>) -> AppSettings {
+    state.settings.read().unwrap().clone()
+}
+
+#[tauri::command]
+pub fn update_settings(
+    mut settings: AppSettings,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<AppSettings, String> {
+    let prev = state.settings.read().unwrap().clone();
+
+    let dir = PathBuf::from(&settings.download_dir);
+    state
+        .engine
+        .set_download_dir(dir)
+        .map_err(|e| format!("Thư mục lưu không hợp lệ: {}", e))?;
+    state.engine.set_auto_accept(settings.auto_accept);
+    state
+        .engine
+        .set_max_bandwidth_mbps(settings.max_bandwidth_mbps);
+    state
+        .engine
+        .set_organize_by_date(settings.organize_by_date);
+
+    if settings.hot_drop_dir.trim().is_empty() {
+        settings.hot_drop_dir = PathBuf::from(&settings.download_dir)
+            .join("HotDrop")
+            .to_string_lossy()
+            .to_string();
+    }
+    if settings.hot_drop_enabled {
+        fs::create_dir_all(&settings.hot_drop_dir)
+            .map_err(|e| format!("Không thể tạo thư mục Hot Drop: {}", e))?;
+    }
+    if settings.hot_drop_enabled != prev.hot_drop_enabled
+        || settings.hot_drop_dir != prev.hot_drop_dir
+    {
+        state.hot_drop_tracker.lock().unwrap().reset();
+    }
+
+    if let Ok(exe_path) = std::env::current_exe() {
+        state
+            .platform
+            .set_auto_start(settings.auto_start, &exe_path)
+            .map_err(|e| e.to_string())?;
+        state
+            .platform
+            .set_context_menu(settings.context_menu_enabled, &exe_path)
+            .map_err(|e| e.to_string())?;
+    }
+
+    if settings.live_clipboard_sync && !prev.live_clipboard_sync {
+        seed_clipboard_hash(&state);
+    }
+
+    state.save_settings(&settings)?;
+    *state.settings.write().unwrap() = settings.clone();
+    let _ = app.emit("ljruidrop://settings-updated", settings.clone());
+    Ok(settings)
+}
+
+#[tauri::command]
+pub fn show_main_window_cmd(app: AppHandle) {
+    show_main_window(&app);
+}
+
+#[tauri::command]
+pub fn open_download_folder(
+    path: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let target = path
+        .map(PathBuf::from)
+        .unwrap_or_else(|| state.engine.download_dir());
+    let folder = if target.is_file() {
+        target.parent().unwrap_or(&target).to_path_buf()
+    } else {
+        target
+    };
+    let _ = fs::create_dir_all(&folder);
+
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(&folder)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&folder)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&folder)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn open_file(path: String) -> Result<(), String> {
+    let p = Path::new(&path);
+    if !p.exists() {
+        return Err("Tệp không còn tồn tại trên ổ đĩa".to_string());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(p)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(p)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(p)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn get_image_thumbnail(path: String) -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(move || -> Result<Option<String>, String> {
+        let p = Path::new(&path);
+        if !p.is_file() {
+            return Ok(None);
+        }
+        let ext = p
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        let mime = match ext.as_str() {
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "webp" => "image/webp",
+            "gif" => "image/gif",
+            _ => return Ok(None),
+        };
+        let meta = fs::metadata(p).map_err(|e| e.to_string())?;
+        if meta.len() == 0 || meta.len() > MAX_THUMBNAIL_BYTES {
+            return Ok(None);
+        }
+        let bytes = fs::read(p).map_err(|e| e.to_string())?;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        Ok(Some(format!("data:{};base64,{}", mime, encoded)))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub fn get_transfer_history(state: State<'_, AppState>) -> Vec<TransferHistoryItem> {
+    state.history.read().unwrap().clone()
+}
+
+#[tauri::command]
+pub fn clear_transfer_history(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<TransferHistoryItem>, String> {
+    let empty = state.clear_history();
+    let _ = app.emit("ljruidrop://history-updated", empty.clone());
+    Ok(empty)
+}
+
+#[tauri::command]
+pub fn take_pending_send_paths(state: State<'_, AppState>) -> Vec<String> {
+    let mut guard = state.pending_send_paths.lock().unwrap();
+    std::mem::take(&mut *guard)
+}
+
+#[tauri::command]
+pub fn get_local_ips() -> Vec<String> {
+    list_local_lan_ips()
+}
+
+#[tauri::command]
+pub async fn connect_direct_ip(ip: String, state: State<'_, AppState>) -> Result<PeerInfo, String> {
+    state
+        .engine
+        .connect_direct_ip(&ip)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn rescan_peers(state: State<'_, AppState>) -> Result<(), String> {
+    state.engine.trigger_rescan();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn get_firewall_status(state: State<'_, AppState>) -> Result<bool, String> {
+    let platform = state.platform.clone();
+    tokio::task::spawn_blocking(move || platform.check_firewall_ready())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn ensure_firewall(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    let platform = state.platform.clone();
+    let ready = tokio::task::spawn_blocking(move || platform.ensure_firewall_rules())
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit("ljruidrop://firewall-status", ready);
+    Ok(ready)
+}
+
+#[tauri::command]
+pub async fn start_web_drop(
+    shared_paths: Vec<String>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<WebDropSessionInfo, String> {
+    let mut guard = state.web_drop.lock().await;
+    if let Some(old) = guard.take() {
+        old.shutdown();
+    }
+
+    let lan_ip = list_local_lan_ips()
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    let download_dir = state.engine.download_dir();
+    let organize_by_date = state.engine.organize_by_date();
+
+    let app_cb = app.clone();
+    let on_uploaded = Arc::new(move |hist_item: TransferHistoryItem, notice| {
+        if let Some(st) = app_cb.try_state::<AppState>() {
+            let updated = st.push_history(hist_item.clone());
+            let _ = app_cb.emit("ljruidrop://history-updated", updated);
+        }
+        send_desktop_notification(
+            &app_cb,
+            "Web Drop — Đã nhận tệp từ điện thoại",
+            &hist_item.file_name,
+            true,
+        );
+        let _ = app_cb.emit("ljruidrop://web-drop-received", notice);
+    });
+
+    let app_dev = app.clone();
+    let on_devices_changed = Arc::new(move |devices: Vec<WebDropDeviceRequest>| {
+        if devices.iter().any(|d| d.status == "pending") {
+            send_desktop_notification(
+                &app_dev,
+                "Web Drop — Yêu cầu xác nhận thiết bị",
+                "Có điện thoại vừa quét mã QR, hãy xác nhận trên PC.",
+                true,
+            );
+        }
+        let _ = app_dev.emit("ljruidrop://web-drop-devices", devices);
+    });
+
+    let app_exp = app.clone();
+    let on_expired = Arc::new(move || {
+        let _ = app_exp.emit("ljruidrop://web-drop-expired", true);
+    });
+
+    let handle = start_web_drop_server(
+        lan_ip,
+        DEFAULT_WEB_DROP_PORT,
+        download_dir,
+        organize_by_date,
+        shared_paths,
+        WEB_DROP_TTL_SECS,
+        on_uploaded,
+        on_devices_changed,
+        on_expired,
+    )
+    .await?;
+
+    let info = handle.info.clone();
+    *guard = Some(handle);
+    Ok(info)
+}
+
+#[tauri::command]
+pub async fn stop_web_drop(state: State<'_, AppState>) -> Result<(), String> {
+    let mut guard = state.web_drop.lock().await;
+    if let Some(handle) = guard.take() {
+        handle.shutdown();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn add_web_drop_files(
+    paths: Vec<String>,
+    state: State<'_, AppState>,
+) -> Result<Vec<WebDropFile>, String> {
+    let guard = state.web_drop.lock().await;
+    let Some(handle) = guard.as_ref() else {
+        return Err("Phiên Web Drop chưa được khởi động".to_string());
+    };
+    Ok(handle.add_files(paths))
+}
+
+#[tauri::command]
+pub async fn get_web_drop_devices(
+    state: State<'_, AppState>,
+) -> Result<Vec<WebDropDeviceRequest>, String> {
+    let guard = state.web_drop.lock().await;
+    Ok(guard.as_ref().map(|h| h.list_devices()).unwrap_or_default())
+}
+
+#[tauri::command]
+pub async fn respond_web_drop_device(
+    device_key: String,
+    approve: bool,
+    state: State<'_, AppState>,
+) -> Result<Vec<WebDropDeviceRequest>, String> {
+    let guard = state.web_drop.lock().await;
+    let Some(handle) = guard.as_ref() else {
+        return Err("Phiên Web Drop chưa được khởi động".to_string());
+    };
+    Ok(handle.set_device_approval(&device_key, approve))
+}
+
+#[tauri::command]
+pub async fn check_github_update() -> Result<GithubUpdateInfo, String> {
+    check_latest_release(env!("CARGO_PKG_VERSION")).await
+}
+
+#[tauri::command]
+pub async fn download_github_update(
+    download_url: String,
+    expected_sha256: Option<String>,
+    version: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<AppUpdateReadyPayload, String> {
+    let app_prog = app.clone();
+    let (staged_path, sha256) = download_and_verify_update(
+        &download_url,
+        expected_sha256.as_deref(),
+        env!("CARGO_PKG_VERSION"),
+        &state.app_data_dir,
+        move |prog| {
+            let _ = app_prog.emit("ljruidrop://github-update-progress", prog);
+        },
+    )
+    .await?;
+
+    let payload = AppUpdateReadyPayload {
+        peer_name: "GitHub Releases".to_string(),
+        version,
+        staged_path,
+        sha256,
+    };
+    let _ = app.emit("ljruidrop://app-update-ready", payload.clone());
+    Ok(payload)
+}
+
+#[tauri::command]
+pub async fn push_self_update(
+    peer_id: String,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let exe_path =
+        std::env::current_exe().map_err(|e| format!("Không tìm thấy tệp chạy hiện tại: {}", e))?;
+    let exe_c = exe_path.clone();
+    let sha256 = tokio::task::spawn_blocking(move || sha256_file_hex(&exe_c))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("Lỗi tính SHA-256: {}", e))?;
+
+    let version = env!("CARGO_PKG_VERSION").to_string();
+    state
+        .engine
+        .send_app_update(&peer_id, exe_path, version, sha256)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn apply_staged_update(
+    staged_path: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let staged = PathBuf::from(&staged_path);
+    if !staged.is_file() {
+        return Err("Tệp cập nhật tạm không tồn tại".to_string());
+    }
+    let file_name = staged
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if file_name != "ljruidrop.update.exe" {
+        return Err("Đường dẫn tệp cập nhật không hợp lệ".to_string());
+    }
+
+    let current_exe =
+        std::env::current_exe().map_err(|e| format!("Không tìm thấy current_exe: {}", e))?;
+
+    if let Some(wd) = state.web_drop.lock().await.take() {
+        wd.shutdown();
+    }
+    state.engine.shutdown();
+
+    #[cfg(target_os = "windows")]
+    {
+        let staged_s = staged.display().to_string();
+        let current_s = current_exe.display().to_string();
+        let cmd_line = format!(
+            "ping 127.0.0.1 -n 2 >nul & move /Y \"{}\" \"{}\" & start \"\" \"{}\"",
+            staged_s, current_s, current_s
+        );
+        std::process::Command::new("cmd")
+            .args(["/C", &cmd_line])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("Không thể khởi chạy tiến trình tự cập nhật: {}", e))?;
+        app.exit(0);
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (current_exe, app);
+        Err("Tự thay thế binary chỉ hỗ trợ trên Windows".to_string())
+    }
+}

@@ -1,0 +1,14 @@
+[package]
+name = "keygen-cli"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+core-crypto = { path = "../core-crypto" }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+hex = { workspace = true }
+platform-bridge = { path = "../platform-bridge" }
+rand = { workspace = true }
+serde_json = { workspace = true }
+uuid = { version = "1", features = ["v4"] }

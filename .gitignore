@@ -1,0 +1,20 @@
+# Private keys & generated license files (NEVER commit)
+private-keys/
+*.lic
+*.key
+
+# Build artifacts & local release binaries
+target/
+dist/
+release/
+node_modules/
+src-tauri/target/
+src-tauri/gen/
+
+# Scratch & OS/editor files
+agy_*.txt
+.DS_Store
+Thumbs.db
+*.log
+.vscode/
+.idea/

@@ -1,0 +1,37 @@
+[package]
+name = "ljruidrop"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "ljruidrop_lib"
+# Keep rlib on desktop (MinGW cdylib exceeds PE 65535 export ordinal limit); add cdylib/staticlib when building mobile targets.
+crate-type = ["rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+arboard = { version = "3", features = ["image-data"] }
+base64 = "0.22"
+blake3 = { workspace = true }
+core-crypto = { path = "../crates/core-crypto" }
+core-transfer = { path = "../crates/core-transfer" }
+hex = { workspace = true }
+platform-bridge = { path = "../crates/platform-bridge" }
+png = "0.17"
+qrcode = "0.14"
+rand = { workspace = true }
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.10"
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-notification = "2"
+tauri-plugin-single-instance = "2"
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = "0.3"
+uuid = { version = "1", features = ["v4"] }

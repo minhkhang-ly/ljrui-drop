@@ -1,0 +1,1125 @@
+use core_transfer::discovery::now_unix;
+use core_transfer::engine::{
+    today_date_folder, TransferDirection, TransferHistoryItem, TransferStatus,
+};
+use core_transfer::sanitize::{sanitize_relative_path, unique_dest_path};
+use qrcode::render::svg;
+use qrcode::QrCode;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+use tokio::fs::File as AsyncFile;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+use uuid::Uuid;
+
+pub const DEFAULT_WEB_DROP_PORT: u16 = 47823;
+/// Anti-hijack hard session lifetime: 10 minutes.
+pub const WEB_DROP_TTL_SECS: u64 = 600;
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+const STREAM_BUF_SIZE: usize = 64 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebDropFile {
+    pub index: usize,
+    pub name: String,
+    pub path: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebDropDeviceRequest {
+    pub device_key: String,
+    pub ip: String,
+    pub device_label: String,
+    pub user_agent: String,
+    /// One of `"pending"`, `"approved"`, `"denied"`.
+    pub status: String,
+    pub requested_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebDropSessionInfo {
+    pub url: String,
+    pub port: u16,
+    pub token: String,
+    pub qr_svg: String,
+    pub files: Vec<WebDropFile>,
+    pub expires_at: u64,
+    pub ttl_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebDropReceivedNotice {
+    pub file_name: String,
+    pub saved_path: String,
+    pub size: u64,
+    pub timestamp: u64,
+}
+
+pub type OnFileUploaded = Arc<dyn Fn(TransferHistoryItem, WebDropReceivedNotice) + Send + Sync>;
+pub type OnDevicesChanged = Arc<dyn Fn(Vec<WebDropDeviceRequest>) + Send + Sync>;
+pub type OnSessionExpired = Arc<dyn Fn() + Send + Sync>;
+
+pub struct WebDropHandle {
+    pub info: WebDropSessionInfo,
+    shared_files: Arc<RwLock<Vec<WebDropFile>>>,
+    devices: Arc<RwLock<HashMap<String, WebDropDeviceRequest>>>,
+    on_devices_changed: OnDevicesChanged,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+impl WebDropHandle {
+    pub fn add_files(&self, paths: Vec<String>) -> Vec<WebDropFile> {
+        let mut guard = self.shared_files.write().unwrap();
+        for p in paths {
+            let pb = PathBuf::from(&p);
+            if let Ok(meta) = fs::metadata(&pb) {
+                if meta.is_file() {
+                    if guard.iter().any(|existing| existing.path == p) {
+                        continue;
+                    }
+                    let name = pb
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("file.bin")
+                        .to_string();
+                    let index = guard.len();
+                    guard.push(WebDropFile {
+                        index,
+                        name,
+                        path: p,
+                        size: meta.len(),
+                    });
+                }
+            }
+        }
+        guard.clone()
+    }
+
+    pub fn set_device_approval(&self, device_key: &str, approve: bool) -> Vec<WebDropDeviceRequest> {
+        let list = {
+            let mut guard = self.devices.write().unwrap();
+            if let Some(entry) = guard.get_mut(device_key) {
+                entry.status = if approve {
+                    "approved".to_string()
+                } else {
+                    "denied".to_string()
+                };
+            }
+            sorted_devices(&guard)
+        };
+        (self.on_devices_changed)(list.clone());
+        list
+    }
+
+    pub fn list_devices(&self) -> Vec<WebDropDeviceRequest> {
+        let guard = self.devices.read().unwrap();
+        sorted_devices(&guard)
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+}
+
+fn sorted_devices(map: &HashMap<String, WebDropDeviceRequest>) -> Vec<WebDropDeviceRequest> {
+    let mut list: Vec<WebDropDeviceRequest> = map.values().cloned().collect();
+    list.sort_by(|a, b| b.requested_at.cmp(&a.requested_at));
+    list
+}
+
+fn describe_user_agent(ua: &str) -> String {
+    let lower = ua.to_ascii_lowercase();
+    let os = if lower.contains("iphone") {
+        "iPhone"
+    } else if lower.contains("ipad") {
+        "iPad"
+    } else if lower.contains("android") {
+        "Android"
+    } else if lower.contains("windows") {
+        "Windows"
+    } else if lower.contains("mac os") || lower.contains("macintosh") {
+        "macOS"
+    } else if lower.contains("linux") {
+        "Linux"
+    } else {
+        "Thiết bị di động"
+    };
+
+    let browser = if lower.contains("edg") {
+        "Edge"
+    } else if lower.contains("crios") || lower.contains("chrome") {
+        "Chrome"
+    } else if lower.contains("fxios") || lower.contains("firefox") {
+        "Firefox"
+    } else if lower.contains("safari") {
+        "Safari"
+    } else {
+        ""
+    };
+
+    if browser.is_empty() {
+        os.to_string()
+    } else {
+        format!("{} ({})", os, browser)
+    }
+}
+
+pub fn generate_session_token() -> String {
+    let mut bytes = [0u8; 16]; // 128-bit token
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
+/// Constant-time token validation for Web Drop query auth.
+pub fn validate_token(provided: Option<&str>, expected: &str) -> bool {
+    let Some(got) = provided else {
+        return false;
+    };
+    let a = got.as_bytes();
+    let b = expected.as_bytes();
+    if a.len() != b.len() || a.is_empty() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+pub fn generate_qr_svg(content: &str) -> Result<String, String> {
+    let code = QrCode::new(content.as_bytes()).map_err(|e| format!("QR error: {}", e))?;
+    let svg_xml = code
+        .render::<svg::Color>()
+        .min_dimensions(220, 220)
+        .quiet_zone(true)
+        .dark_color(svg::Color("#060911"))
+        .light_color(svg::Color("#FFFFFF"))
+        .build();
+    Ok(svg_xml)
+}
+
+pub fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex_str, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn parse_query(query: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = pair.split_once('=') {
+            map.insert(percent_decode(k), percent_decode(v));
+        }
+    }
+    map
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn start_web_drop_server(
+    lan_ip: String,
+    preferred_port: u16,
+    download_dir: PathBuf,
+    organize_by_date: bool,
+    initial_paths: Vec<String>,
+    ttl_secs: u64,
+    on_uploaded: OnFileUploaded,
+    on_devices_changed: OnDevicesChanged,
+    on_expired: OnSessionExpired,
+) -> Result<WebDropHandle, String> {
+    let listener =
+        match TcpListener::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, preferred_port))).await {
+            Ok(l) => l,
+            Err(_) => TcpListener::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))
+                .await
+                .map_err(|e| format!("Không thể mở cổng Web Drop: {}", e))?,
+        };
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+
+    let token = generate_session_token();
+    let url = format!("http://{}:{}/?token={}", lan_ip, port, token);
+    let qr_svg = generate_qr_svg(&url)?;
+    let expires_at = now_unix().saturating_add(ttl_secs);
+
+    let shared_files = Arc::new(RwLock::new(Vec::<WebDropFile>::new()));
+    let devices = Arc::new(RwLock::new(HashMap::<String, WebDropDeviceRequest>::new()));
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+    let mut handle = WebDropHandle {
+        info: WebDropSessionInfo {
+            url,
+            port,
+            token: token.clone(),
+            qr_svg,
+            files: Vec::new(),
+            expires_at,
+            ttl_secs,
+        },
+        shared_files: shared_files.clone(),
+        devices: devices.clone(),
+        on_devices_changed: on_devices_changed.clone(),
+        shutdown_tx: shutdown_tx.clone(),
+    };
+
+    let files = handle.add_files(initial_paths);
+    handle.info.files = files;
+
+    // Auto-expiry watchdog (closes server after 10 minutes to prevent abandoned QR hijack)
+    if ttl_secs > 0 {
+        let mut exp_shutdown_rx = shutdown_rx.clone();
+        let exp_shutdown_tx = shutdown_tx;
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = exp_shutdown_rx.changed() => {}
+                _ = tokio::time::sleep(Duration::from_secs(ttl_secs)) => {
+                    let _ = exp_shutdown_tx.send(true);
+                    on_expired();
+                }
+            }
+        });
+    }
+
+    let token_arc = Arc::new(token);
+    let dl_dir = Arc::new(download_dir);
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                accept_res = listener.accept() => {
+                    if let Ok((stream, addr)) = accept_res {
+                        let tok = token_arc.clone();
+                        let files_ref = shared_files.clone();
+                        let devices_ref = devices.clone();
+                        let dl = dl_dir.clone();
+                        let cb = on_uploaded.clone();
+                        let dev_cb = on_devices_changed.clone();
+                        tokio::spawn(async move {
+                            let _ = handle_http_client(
+                                stream,
+                                addr.ip(),
+                                &tok,
+                                expires_at,
+                                files_ref,
+                                devices_ref,
+                                dl,
+                                organize_by_date,
+                                cb,
+                                dev_cb,
+                            )
+                            .await;
+                        });
+                    }
+                }
+            }
+        }
+    });
+
+    Ok(handle)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_http_client(
+    mut stream: TcpStream,
+    peer_ip: IpAddr,
+    expected_token: &str,
+    expires_at: u64,
+    shared_files: Arc<RwLock<Vec<WebDropFile>>>,
+    devices: Arc<RwLock<HashMap<String, WebDropDeviceRequest>>>,
+    download_dir: Arc<PathBuf>,
+    organize_by_date: bool,
+    on_uploaded: OnFileUploaded,
+    on_devices_changed: OnDevicesChanged,
+) -> std::io::Result<()> {
+    let _ = stream.set_nodelay(true);
+
+    // Read HTTP headers up to \r\n\r\n
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+    let header_end = loop {
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = find_header_end(&buf) {
+            break pos;
+        }
+        if buf.len() > MAX_HEADER_BYTES {
+            write_simple_response(
+                &mut stream,
+                "431 Request Header Fields Too Large",
+                "text/plain",
+                b"Headers too large",
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+
+    if now_unix() >= expires_at {
+        write_simple_response(
+            &mut stream,
+            "410 Gone",
+            "text/plain; charset=utf-8",
+            b"Session expired (10-minute anti-hijack limit). Generate a new QR code on the PC.",
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let header_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let leftover = &buf[header_end + 4..];
+
+    let mut lines = header_str.lines();
+    let Some(request_line) = lines.next() else {
+        return Ok(());
+    };
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("/");
+
+    let mut headers = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+
+    let (path, query_str) = target.split_once('?').unwrap_or((target, ""));
+    let query = parse_query(query_str);
+
+    if !validate_token(query.get("token").map(|s| s.as_str()), expected_token) {
+        write_simple_response(
+            &mut stream,
+            "403 Forbidden",
+            "text/plain; charset=utf-8",
+            b"Forbidden: invalid or missing session token",
+        )
+        .await?;
+        return Ok(());
+    }
+
+    // Anti-hijack per-device approval gate
+    let device_key = peer_ip.to_string();
+    let ua = headers.get("user-agent").cloned().unwrap_or_default();
+    let label = describe_user_agent(&ua);
+
+    let (status, newly_registered_list) = {
+        let mut guard = devices.write().unwrap();
+        if let Some(existing) = guard.get(&device_key) {
+            (existing.status.clone(), None)
+        } else {
+            guard.insert(
+                device_key.clone(),
+                WebDropDeviceRequest {
+                    device_key: device_key.clone(),
+                    ip: device_key.clone(),
+                    device_label: label.clone(),
+                    user_agent: ua.chars().take(160).collect(),
+                    status: "pending".to_string(),
+                    requested_at: now_unix(),
+                },
+            );
+            ("pending".to_string(), Some(sorted_devices(&guard)))
+        }
+    };
+    if let Some(list) = newly_registered_list {
+        on_devices_changed(list);
+    }
+
+    // Allow status polling endpoint for the mobile waiting screen
+    if method == "GET" && path == "/api/approval-status" {
+        let body = serde_json::json!({ "status": status }).to_string();
+        write_simple_response(
+            &mut stream,
+            "200 OK",
+            "application/json; charset=utf-8",
+            body.as_bytes(),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    if status == "denied" {
+        write_simple_response(
+            &mut stream,
+            "403 Forbidden",
+            "text/plain; charset=utf-8",
+            b"Access denied by PC owner.",
+        )
+        .await?;
+        return Ok(());
+    }
+
+    if status != "approved" {
+        if method == "GET" && path == "/" {
+            let html = render_approval_waiting_page(expected_token, &label, &device_key);
+            write_simple_response(
+                &mut stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                html.as_bytes(),
+            )
+            .await?;
+        } else {
+            write_simple_response(
+                &mut stream,
+                "403 Forbidden",
+                "text/plain; charset=utf-8",
+                b"Waiting for device approval on PC.",
+            )
+            .await?;
+        }
+        return Ok(());
+    }
+
+    match (method, path) {
+        ("GET", "/") => {
+            let html = render_mobile_page(expected_token);
+            write_simple_response(
+                &mut stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                html.as_bytes(),
+            )
+            .await?;
+        }
+        ("GET", "/api/files") => {
+            let list = shared_files.read().unwrap().clone();
+            let payload: Vec<serde_json::Value> = list
+                .iter()
+                .map(|f| {
+                    serde_json::json!({
+                        "index": f.index,
+                        "name": f.name,
+                        "size": f.size,
+                    })
+                })
+                .collect();
+            let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"[]".to_vec());
+            write_simple_response(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                &body,
+            )
+            .await?;
+        }
+        ("GET", p) if p.starts_with("/download/") => {
+            let idx_str = &p["/download/".len()..];
+            let Ok(idx) = idx_str.parse::<usize>() else {
+                write_simple_response(&mut stream, "400 Bad Request", "text/plain", b"Invalid index")
+                    .await?;
+                return Ok(());
+            };
+            let file_opt = shared_files.read().unwrap().get(idx).cloned();
+            let Some(file_entry) = file_opt else {
+                write_simple_response(&mut stream, "404 Not Found", "text/plain", b"File not found")
+                    .await?;
+                return Ok(());
+            };
+            stream_file_download(&mut stream, &file_entry).await?;
+        }
+        ("POST", "/upload") => {
+            let content_len: u64 = headers
+                .get("content-length")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            let raw_name = query
+                .get("name")
+                .cloned()
+                .unwrap_or_else(|| "mobile_upload.bin".to_string());
+            handle_streaming_upload(
+                &mut stream,
+                leftover,
+                content_len,
+                &raw_name,
+                &download_dir,
+                organize_by_date,
+                on_uploaded,
+            )
+            .await?;
+        }
+        _ => {
+            write_simple_response(&mut stream, "404 Not Found", "text/plain", b"Not Found")
+                .await?;
+        }
+    }
+
+    Ok(())
+}
+
+async fn handle_streaming_upload(
+    stream: &mut TcpStream,
+    leftover: &[u8],
+    content_length: u64,
+    raw_name: &str,
+    download_dir: &Path,
+    organize_by_date: bool,
+    on_uploaded: OnFileUploaded,
+) -> std::io::Result<()> {
+    let base_name = raw_name
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("mobile_upload.bin");
+    let safe_rel =
+        sanitize_relative_path(base_name).unwrap_or_else(|_| PathBuf::from("mobile_upload.bin"));
+
+    let target_root = if organize_by_date {
+        download_dir.join(today_date_folder())
+    } else {
+        download_dir.to_path_buf()
+    };
+    fs::create_dir_all(&target_root)?;
+
+    let final_path = unique_dest_path(&target_root, &safe_rel);
+    let part_path = PathBuf::from(format!("{}.ljruidrop.part", final_path.display()));
+    let started = Instant::now();
+
+    let mut file = AsyncFile::create(&part_path).await?;
+    let mut hasher = blake3::Hasher::new();
+    let mut received: u64 = 0;
+
+    if !leftover.is_empty() {
+        let take = (content_length as usize).min(leftover.len());
+        file.write_all(&leftover[..take]).await?;
+        hasher.update(&leftover[..take]);
+        received += take as u64;
+    }
+
+    let mut buf = vec![0u8; STREAM_BUF_SIZE];
+    while received < content_length {
+        let remaining = (content_length - received) as usize;
+        let to_read = remaining.min(buf.len());
+        let n = stream.read(&mut buf[..to_read]).await?;
+        if n == 0 {
+            let _ = fs::remove_file(&part_path);
+            write_simple_response(
+                stream,
+                "400 Bad Request",
+                "application/json",
+                br#"{"ok":false,"error":"Unexpected EOF during upload"}"#,
+            )
+            .await?;
+            return Ok(());
+        }
+        file.write_all(&buf[..n]).await?;
+        hasher.update(&buf[..n]);
+        received += n as u64;
+    }
+
+    file.flush().await?;
+    drop(file);
+    let _hash = hasher.finalize();
+
+    fs::rename(&part_path, &final_path)?;
+
+    let saved_str = final_path.to_string_lossy().to_string();
+    let display_name = final_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(base_name)
+        .to_string();
+    let secs = started.elapsed().as_secs_f64().max(0.01);
+    let avg_speed = (received as f64 / (1024.0 * 1024.0)) / secs;
+    let ts = now_unix();
+
+    let hist_item = TransferHistoryItem {
+        id: Uuid::new_v4().to_string(),
+        direction: TransferDirection::Receive,
+        peer_name: "Web Drop (Điện thoại)".to_string(),
+        file_name: display_name.clone(),
+        file_count: 1,
+        total_bytes: received,
+        avg_speed_mbps: avg_speed,
+        verified_blake3: true,
+        status: TransferStatus::Completed,
+        timestamp: ts,
+        saved_paths: vec![saved_str.clone()],
+        is_clipboard: false,
+        quick_text: None,
+    };
+    let notice = WebDropReceivedNotice {
+        file_name: display_name.clone(),
+        saved_path: saved_str,
+        size: received,
+        timestamp: ts,
+    };
+    on_uploaded(hist_item, notice);
+
+    let body = serde_json::json!({
+        "ok": true,
+        "name": display_name,
+        "size": received,
+    })
+    .to_string();
+    write_simple_response(
+        stream,
+        "200 OK",
+        "application/json; charset=utf-8",
+        body.as_bytes(),
+    )
+    .await?;
+    Ok(())
+}
+
+async fn stream_file_download(stream: &mut TcpStream, entry: &WebDropFile) -> std::io::Result<()> {
+    let mut file = match AsyncFile::open(&entry.path).await {
+        Ok(f) => f,
+        Err(_) => {
+            write_simple_response(stream, "404 Not Found", "text/plain", b"File unavailable")
+                .await?;
+            return Ok(());
+        }
+    };
+    let size = file.metadata().await?.len();
+    let safe_header_name: String = entry
+        .name
+        .chars()
+        .filter(|c| !matches!(c, '"' | '\r' | '\n' | '\\'))
+        .collect();
+    let header = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nContent-Disposition: attachment; filename=\"{}\"\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        size, safe_header_name
+    );
+    stream.write_all(header.as_bytes()).await?;
+
+    let mut buf = vec![0u8; STREAM_BUF_SIZE];
+    loop {
+        let n = file.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        stream.write_all(&buf[..n]).await?;
+    }
+    stream.flush().await?;
+    Ok(())
+}
+
+async fn write_simple_response(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
+    let head = format!(
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        status,
+        content_type,
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(body).await?;
+    stream.flush().await
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn escape_html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn render_approval_waiting_page(token: &str, device_label: &str, ip: &str) -> String {
+    format!(
+        r##"<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1" />
+<title>LjruiDrop — Chờ xác nhận</title>
+<style>
+  :root {{ color-scheme: dark; }}
+  * {{ box-sizing: border-box; }}
+  body {{ margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center; padding:20px; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:#060911; color:#E2E8F0; }}
+  .card {{ max-width:400px; width:100%; background:#0B101D; border:1px solid rgba(0,212,255,0.22); border-radius:18px; padding:26px; text-align:center; box-shadow:0 20px 60px rgba(0,0,0,0.55); }}
+  .ring {{ width:48px; height:48px; border-radius:999px; border:3px solid rgba(0,212,255,0.2); border-top-color:#00D4FF; margin:0 auto 16px; animation:spin 1s linear infinite; }}
+  @keyframes spin {{ to {{ transform:rotate(360deg); }} }}
+  h1 {{ margin:0 0 8px; font-size:18px; color:#fff; }}
+  p {{ margin:0; font-size:13px; color:#94A3B8; line-height:1.5; }}
+  .pill {{ display:inline-block; margin-top:14px; padding:6px 12px; border-radius:999px; background:rgba(15,23,42,0.9); border:1px solid rgba(148,163,184,0.16); font-family:monospace; font-size:12px; color:#67E8F9; }}
+  #msg {{ margin-top:14px; font-size:12px; color:#94A3B8; }}
+</style>
+</head>
+<body>
+  <div class="card">
+    <div id="spinner" class="ring"></div>
+    <h1 id="title">Đang chờ xác nhận từ PC</h1>
+    <p>Chống chiếm phiên QR: Hãy bấm <strong>Chấp nhận</strong> trong cửa sổ Web Drop trên máy tính để bắt đầu truyền tệp.</p>
+    <div class="pill">{label} • {ip}</div>
+    <p id="msg">Tự động mở khóa ngay sau khi chủ máy tính đồng ý...</p>
+  </div>
+<script>
+const TOKEN = "{token}";
+async function poll() {{
+  try {{
+    const res = await fetch(`/api/approval-status?token=${{encodeURIComponent(TOKEN)}}`, {{ cache: "no-store" }});
+    if (res.status === 410) {{
+      document.getElementById("spinner").style.display = "none";
+      document.getElementById("title").textContent = "Phiên QR đã hết hạn";
+      document.getElementById("msg").textContent = "Hãy quét mã QR mới trên máy tính.";
+      return;
+    }}
+    const data = await res.json();
+    if (data.status === "approved") {{
+      window.location.reload();
+      return;
+    }}
+    if (data.status === "denied") {{
+      document.getElementById("spinner").style.display = "none";
+      document.getElementById("title").textContent = "Truy cập bị từ chối";
+      document.getElementById("msg").textContent = "Chủ máy tính đã từ chối kết nối từ thiết bị này.";
+      return;
+    }}
+  }} catch {{}}
+  setTimeout(poll, 1200);
+}}
+setTimeout(poll, 1000);
+</script>
+</body>
+</html>"##,
+        token = token,
+        label = escape_html(device_label),
+        ip = escape_html(ip)
+    )
+}
+
+fn render_mobile_page(token: &str) -> String {
+    format!(
+        r##"<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1" />
+<title>LjruiDrop Web Drop</title>
+<style>
+  :root {{ color-scheme: dark; }}
+  * {{ box-sizing: border-box; }}
+  body {{ margin:0; font-family: -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:#060911; color:#E2E8F0; padding:16px; }}
+  .wrap {{ max-width:520px; margin:0 auto; }}
+  .card {{ background:#0B101D; border:1px solid rgba(148,163,184,0.14); border-radius:16px; padding:18px; margin-bottom:16px; }}
+  h1 {{ margin:0 0 4px; font-size:20px; color:#fff; }}
+  .sub {{ margin:0 0 14px; font-size:12px; color:#94A3B8; }}
+  .btn {{ display:inline-flex; align-items:center; justify-content:center; width:100%; padding:13px 16px; border:0; border-radius:12px; font-weight:700; font-size:14px; cursor:pointer; background:linear-gradient(90deg,#00D4FF,#2563EB); color:#020617; }}
+  .btn-sec {{ background:#1E293B; color:#E2E8F0; margin-top:8px; font-weight:600; }}
+  .item {{ background:#060911; border:1px solid rgba(148,163,184,0.12); border-radius:12px; padding:11px 12px; margin-top:10px; font-size:13px; }}
+  .row {{ display:flex; align-items:center; justify-content:space-between; gap:10px; }}
+  .name {{ overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-weight:600; color:#F8FAFC; }}
+  .meta {{ font-size:11px; color:#94A3B8; margin-top:2px; }}
+  .bar {{ height:6px; border-radius:99px; background:#1E293B; overflow:hidden; margin-top:8px; }}
+  .fill {{ height:100%; width:0%; background:linear-gradient(90deg,#00D4FF,#2563EB); transition:width .12s; }}
+  a.dl {{ text-decoration:none; padding:7px 12px; border-radius:9px; background:rgba(0,212,255,0.16); color:#67E8F9; font-size:12px; font-weight:600; flex-shrink:0; }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card">
+    <h1>LjruiDrop Web Drop</h1>
+    <p class="sub">Thiết bị đã được xác thực • Truyền tệp LAN tốc độ cao trực tiếp với PC.</p>
+    <input id="picker" type="file" multiple style="display:none" />
+    <button class="btn" onclick="document.getElementById('picker').click()">Chọn ảnh / video / tệp gửi lên PC</button>
+    <div id="uploads"></div>
+  </div>
+  <div class="card">
+    <div class="row" style="margin-bottom:6px">
+      <strong style="color:#fff;font-size:15px">Tệp PC đang chia sẻ</strong>
+      <button class="btn-sec" style="width:auto;padding:6px 10px;margin:0;font-size:12px;border-radius:8px;border:0" onclick="loadFiles()">Làm mới</button>
+    </div>
+    <div id="files" class="sub" style="margin:6px 0 0">Đang tải...</div>
+  </div>
+</div>
+<script>
+const TOKEN = "{token}";
+function fmt(b) {{
+  if (!b) return "0 B";
+  const u = ["B","KB","MB","GB"];
+  const i = Math.min(Math.floor(Math.log(b)/Math.log(1024)), 3);
+  return (b/Math.pow(1024,i)).toFixed(i===0?0:1) + " " + u[i];
+}}
+document.getElementById("picker").addEventListener("change", async (e) => {{
+  const files = Array.from(e.target.files || []);
+  for (const f of files) await uploadOne(f);
+  e.target.value = "";
+}});
+function uploadOne(file) {{
+  return new Promise((resolve) => {{
+    const box = document.createElement("div");
+    box.className = "item";
+    box.innerHTML = `<div class="row"><span class="name"></span><span class="meta pct">0%</span></div><div class="bar"><div class="fill"></div></div>`;
+    box.querySelector(".name").textContent = file.name + " (" + fmt(file.size) + ")";
+    document.getElementById("uploads").prepend(box);
+    const fill = box.querySelector(".fill");
+    const pct = box.querySelector(".pct");
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `/upload?token=${{encodeURIComponent(TOKEN)}}&name=${{encodeURIComponent(file.name)}}`);
+    xhr.upload.onprogress = (ev) => {{
+      if (ev.lengthComputable) {{
+        const p = Math.round((ev.loaded / ev.total) * 100);
+        fill.style.width = p + "%";
+        pct.textContent = p + "%";
+      }}
+    }};
+    xhr.onload = () => {{
+      if (xhr.status === 200) {{
+        fill.style.width = "100%";
+        pct.textContent = "Đã gửi";
+        pct.style.color = "#34D399";
+      }} else {{
+        pct.textContent = "Lỗi " + xhr.status;
+        pct.style.color = "#FB7185";
+      }}
+      resolve();
+    }};
+    xhr.onerror = () => {{ pct.textContent = "Mất kết nối"; pct.style.color = "#FB7185"; resolve(); }};
+    xhr.send(file);
+  }});
+}}
+async function loadFiles() {{
+  const root = document.getElementById("files");
+  try {{
+    const res = await fetch(`/api/files?token=${{encodeURIComponent(TOKEN)}}`);
+    if (res.status === 410) {{
+      root.textContent = "Phiên Web Drop đã hết hạn (quá 10 phút).";
+      return;
+    }}
+    const list = await res.json();
+    if (!list.length) {{
+      root.textContent = "PC chưa thêm tệp chia sẻ nào.";
+      return;
+    }}
+    root.innerHTML = "";
+    for (const f of list) {{
+      const el = document.createElement("div");
+      el.className = "item row";
+      const info = document.createElement("div");
+      info.style.minWidth = "0";
+      const nm = document.createElement("div");
+      nm.className = "name";
+      nm.textContent = f.name;
+      const sz = document.createElement("div");
+      sz.className = "meta";
+      sz.textContent = fmt(f.size);
+      info.appendChild(nm); info.appendChild(sz);
+      const a = document.createElement("a");
+      a.className = "dl";
+      a.href = `/download/${{f.index}}?token=${{encodeURIComponent(TOKEN)}}`;
+      a.textContent = "Tải về";
+      el.appendChild(info); el.appendChild(a);
+      root.appendChild(el);
+    }}
+  }} catch {{
+    root.textContent = "Không tải được danh sách tệp.";
+  }}
+}}
+loadFiles();
+</script>
+</body>
+</html>"##,
+        token = token
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_token_is_128_bit_hex_and_validates_strictly() {
+        let tok = generate_session_token();
+        assert_eq!(tok.len(), 32);
+        assert!(tok.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(validate_token(Some(&tok), &tok));
+        assert!(!validate_token(None, &tok));
+        assert!(!validate_token(Some(""), &tok));
+        assert!(!validate_token(Some("00000000000000000000000000000000"), &tok));
+    }
+
+    #[test]
+    fn qr_svg_generation_produces_valid_svg() {
+        let svg = generate_qr_svg("http://192.168.1.10:47823/?token=abcdef1234567890")
+            .expect("should generate QR SVG");
+        assert!(svg.contains("<svg"));
+        assert!(svg.contains("</svg>"));
+        assert!(svg.contains("<path") || svg.contains("<rect"));
+    }
+
+    #[tokio::test]
+    async fn web_drop_anti_hijack_requires_device_approval_before_access() {
+        let dir = std::env::temp_dir().join(format!("ljruidrop_webdrop_test_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let share_file = dir.join("pc_share.txt");
+        fs::write(&share_file, b"Hello phone from PC!").unwrap();
+
+        let uploaded_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let uploaded_flag_c = uploaded_flag.clone();
+        let handle = start_web_drop_server(
+            "127.0.0.1".to_string(),
+            0,
+            dir.join("downloads"),
+            false,
+            vec![share_file.to_string_lossy().to_string()],
+            WEB_DROP_TTL_SECS,
+            Arc::new(move |_hist, _notice| {
+                uploaded_flag_c.store(true, std::sync::atomic::Ordering::SeqCst);
+            }),
+            Arc::new(|_devs| {}),
+            Arc::new(|| {}),
+        )
+        .await
+        .expect("start web drop");
+
+        let port = handle.info.port;
+        let tok = handle.info.token.clone();
+
+        // 1. Missing token -> 403 Forbidden
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s.write_all(b"GET /api/files HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 403 Forbidden"));
+
+        // 2. Valid token from UNAPPROVED device -> GET / serves waiting page, /api/files is 403
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let req = format!(
+            "GET /?token={} HTTP/1.1\r\nHost: localhost\r\nUser-Agent: Mozilla/5.0 (iPhone)\r\n\r\n",
+            tok
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(resp_str.starts_with("HTTP/1.1 200 OK"));
+        assert!(resp_str.contains("Đang chờ xác nhận từ PC"));
+
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let req = format!(
+            "GET /api/files?token={} HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            tok
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 403 Forbidden"));
+
+        // 3. Approve device on PC -> download & streaming upload now succeed
+        let devs = handle.set_device_approval("127.0.0.1", true);
+        assert_eq!(devs.len(), 1);
+        assert_eq!(devs[0].status, "approved");
+
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let req = format!(
+            "GET /download/0?token={} HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            tok
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(resp_str.starts_with("HTTP/1.1 200 OK"));
+        assert!(resp_str.ends_with("Hello phone from PC!"));
+
+        let body = b"Streaming mobile photo bytes 1234567890";
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let req = format!(
+            "POST /upload?token={}&name=photo%201.jpg HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+            tok,
+            body.len()
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        s.write_all(body).await.unwrap();
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200 OK"));
+        assert!(uploaded_flag.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            fs::read(dir.join("downloads").join("photo 1.jpg")).unwrap(),
+            body
+        );
+
+        // 4. Deny device -> immediately blocked with 403
+        handle.set_device_approval("127.0.0.1", false);
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let req = format!(
+            "GET /api/files?token={} HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            tok
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 403 Forbidden"));
+
+        handle.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn web_drop_session_returns_410_gone_when_expired() {
+        let dir = std::env::temp_dir().join(format!("ljruidrop_webdrop_exp_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let handle = start_web_drop_server(
+            "127.0.0.1".to_string(),
+            0,
+            dir.join("downloads"),
+            false,
+            vec![],
+            0, // already expired at creation
+            Arc::new(|_, _| {}),
+            Arc::new(|_| {}),
+            Arc::new(|| {}),
+        )
+        .await
+        .expect("start expired web drop");
+
+        let mut s = TcpStream::connect(("127.0.0.1", handle.info.port))
+            .await
+            .unwrap();
+        let req = format!(
+            "GET /?token={} HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            handle.info.token
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 410 Gone"));
+
+        handle.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

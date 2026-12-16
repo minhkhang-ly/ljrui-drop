@@ -1,0 +1,255 @@
+import { useEffect, useMemo, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import {
+  ArrowDownLeft,
+  ArrowUpRight,
+  Check,
+  CheckCircle2,
+  Clipboard,
+  Copy,
+  ExternalLink,
+  FolderOpen,
+  MessageSquareText,
+  Search,
+  Trash2,
+} from "lucide-react";
+import {
+  extractFirstHttpUrl,
+  formatBytes,
+  formatTimestamp,
+  type TransferHistoryItem,
+} from "../types";
+
+interface Props {
+  items: TransferHistoryItem[];
+  onOpenFolder: (path?: string) => void;
+  onOpenFile: (path: string) => void;
+  onOpenUrl: (url: string) => void;
+  onClearHistory: () => Promise<void>;
+}
+
+const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif)$/i;
+
+function ImageThumbnail({ path }: { path: string }) {
+  const [src, setSrc] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    invoke<string | null>("get_image_thumbnail", { path })
+      .then((res) => {
+        if (!cancelled && res) setSrc(res);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [path]);
+
+  if (!src) return null;
+  return (
+    <img
+      src={src}
+      alt="preview"
+      className="h-11 w-11 shrink-0 rounded-lg border border-slate-700/80 object-cover shadow-sm"
+    />
+  );
+}
+
+export function HistoryView({
+  items,
+  onOpenFolder,
+  onOpenFile,
+  onOpenUrl,
+  onClearHistory,
+}: Props) {
+  const [query, setQuery] = useState("");
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [clearing, setClearing] = useState(false);
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return items;
+    return items.filter(
+      (item) =>
+        item.file_name.toLowerCase().includes(q) ||
+        item.peer_name.toLowerCase().includes(q) ||
+        (item.quick_text && item.quick_text.toLowerCase().includes(q)),
+    );
+  }, [items, query]);
+
+  async function copyQuickText(id: string, text: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedId(id);
+      setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1500);
+    } catch {
+      // ignore
+    }
+  }
+
+  async function handleClear() {
+    if (clearing || items.length === 0) return;
+    setClearing(true);
+    try {
+      await onClearHistory();
+    } finally {
+      setClearing(false);
+    }
+  }
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col gap-3">
+      {/* Search + Clear Toolbar */}
+      <div className="flex items-center gap-2">
+        <div className="relative flex-1">
+          <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
+          <input
+            type="text"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Tìm theo tên tệp, thiết bị hoặc nội dung ghi chú..."
+            className="w-full rounded-xl border border-slate-800 bg-[#111827]/80 py-2 pr-3 pl-9 text-xs text-slate-100 placeholder:text-slate-500 focus:border-[#00D4FF] focus:outline-none"
+          />
+        </div>
+        {items.length > 0 && (
+          <button
+            type="button"
+            disabled={clearing}
+            onClick={handleClear}
+            className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs font-medium text-rose-300 transition hover:bg-rose-500/20 disabled:opacity-50"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            Xóa lịch sử
+          </button>
+        )}
+      </div>
+
+      {filtered.length === 0 ? (
+        <div className="glass-panel flex flex-1 flex-col items-center justify-center rounded-2xl p-10 text-center">
+          <p className="text-sm font-medium text-slate-300">
+            {items.length === 0
+              ? "Chưa có lịch sử truyền dữ liệu"
+              : "Không tìm thấy mục nào khớp từ khóa"}
+          </p>
+          <p className="mt-1 text-xs text-slate-500">
+            Mọi phiên truyền tệp, ghi chú, Web Drop và clipboard sẽ xuất hiện tại đây.
+          </p>
+        </div>
+      ) : (
+        <div className="flex-1 space-y-2.5 overflow-y-auto pr-1">
+          {filtered.map((item) => {
+            const isSend = item.direction === "send";
+            const openPath = item.saved_paths[0];
+            const hasImageThumb = Boolean(openPath && IMAGE_EXT_RE.test(openPath));
+            const quickUrl = item.quick_text ? extractFirstHttpUrl(item.quick_text) : null;
+
+            return (
+              <div
+                key={item.id}
+                className="glass-panel flex items-center justify-between gap-3 rounded-xl px-4 py-3 transition hover:border-cyan-500/30"
+              >
+                <div className="flex min-w-0 items-center gap-3">
+                  {hasImageThumb && openPath ? (
+                    <ImageThumbnail path={openPath} />
+                  ) : (
+                    <div
+                      className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg ${
+                        item.quick_text
+                          ? "bg-violet-500/15 text-violet-300"
+                          : item.is_clipboard
+                            ? "bg-indigo-500/15 text-indigo-300"
+                            : isSend
+                              ? "bg-blue-500/15 text-blue-300"
+                              : "bg-cyan-500/15 text-[#00D4FF]"
+                      }`}
+                    >
+                      {item.quick_text ? (
+                        <MessageSquareText className="h-4 w-4" />
+                      ) : item.is_clipboard ? (
+                        <Clipboard className="h-4 w-4" />
+                      ) : isSend ? (
+                        <ArrowUpRight className="h-4 w-4" />
+                      ) : (
+                        <ArrowDownLeft className="h-4 w-4" />
+                      )}
+                    </div>
+                  )}
+
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      {openPath && !item.is_clipboard ? (
+                        <button
+                          type="button"
+                          onClick={() => onOpenFile(openPath)}
+                          title="Nhấp để mở tệp trực tiếp"
+                          className="cursor-pointer truncate text-left text-sm font-medium text-white underline-offset-2 transition hover:text-[#00D4FF] hover:underline"
+                        >
+                          {item.file_name}
+                        </button>
+                      ) : (
+                        <p className="truncate text-sm font-medium text-white">{item.file_name}</p>
+                      )}
+                      {item.verified_blake3 && (
+                        <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
+                          <CheckCircle2 className="h-3 w-3" />
+                          BLAKE3
+                        </span>
+                      )}
+                    </div>
+                    <p className="mt-0.5 text-xs text-slate-400">
+                      {isSend ? "Gửi tới" : "Nhận từ"}{" "}
+                      <span className="text-slate-200">{item.peer_name}</span> •{" "}
+                      {formatBytes(item.total_bytes)}
+                      {item.avg_speed_mbps > 0 && ` • ${item.avg_speed_mbps.toFixed(1)} MB/s`} •{" "}
+                      {formatTimestamp(item.timestamp)}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {item.quick_text && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => copyQuickText(item.id, item.quick_text!)}
+                        className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-slate-800/80 px-2.5 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-cyan-500/20 hover:text-cyan-200"
+                      >
+                        {copiedId === item.id ? (
+                          <Check className="h-3.5 w-3.5 text-emerald-400" />
+                        ) : (
+                          <Copy className="h-3.5 w-3.5" />
+                        )}
+                        {copiedId === item.id ? "Đã copy" : "Copy"}
+                      </button>
+                      {quickUrl && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenUrl(quickUrl)}
+                          className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-cyan-500/15 px-2.5 py-1.5 text-xs font-medium text-cyan-200 transition hover:bg-cyan-500/25"
+                        >
+                          <ExternalLink className="h-3.5 w-3.5" />
+                          Mở Link
+                        </button>
+                      )}
+                    </>
+                  )}
+                  {!item.is_clipboard && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenFolder(openPath)}
+                      title="Mở thư mục chứa tệp"
+                      className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg bg-slate-800/80 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-cyan-500/20 hover:text-cyan-200"
+                    >
+                      <FolderOpen className="h-3.5 w-3.5" />
+                      Mở thư mục
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
