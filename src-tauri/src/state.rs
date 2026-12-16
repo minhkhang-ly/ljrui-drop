@@ -46,6 +46,8 @@ pub struct SyncPairConfig {
     pub enabled: bool,
     #[serde(default = "default_sync_ignores")]
     pub ignore_patterns: Vec<String>,
+    #[serde(default)]
+    pub sync_deletes: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -83,6 +85,8 @@ pub struct AppSettings {
     pub strict_tofu: bool,
     #[serde(default)]
     pub sync_pairs: Vec<SyncPairConfig>,
+    #[serde(default)]
+    pub focus_mode: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -442,6 +446,7 @@ impl AppState {
             room_passphrase: String::new(),
             strict_tofu: false,
             sync_pairs: Vec::new(),
+            focus_mode: false,
         }
     }
 

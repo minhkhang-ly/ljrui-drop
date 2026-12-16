@@ -36,7 +36,8 @@ pub fn should_bypass_lz4(path: &Path) -> bool {
 
 pub const CHUNK_SIZE: usize = 4 * 1024 * 1024; // 4 MB
 pub const PARALLEL_THRESHOLD: u64 = 16 * 1024 * 1024; // 16 MB
-pub const MAX_PARALLEL_STREAMS: usize = 4;
+pub const MAX_PARALLEL_STREAMS: usize = 8;
+pub const DEFAULT_PARALLEL_STREAMS: u8 = 4;
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024; // 8 MB safety limit
 pub const MAX_CLIPBOARD_BYTES: u64 = 64 * 1024 * 1024; // 64 MB cap
 
@@ -95,11 +96,15 @@ pub enum WireMessage {
         update_sha256: Option<String>,
         #[serde(default)]
         sync_pair_id: Option<String>,
+        #[serde(default)]
+        sync_base_hash: Option<String>,
     },
     TransferAccept {
         transfer_id: String,
         session_token: String,
         completed_chunks: Vec<Vec<u32>>,
+        #[serde(default)]
+        skipped_file_indices: Vec<u32>,
     },
     TransferReject {
         transfer_id: String,
@@ -144,6 +149,15 @@ pub enum WireMessage {
     },
     QuickTextAck {
         transfer_id: String,
+    },
+    SyncDelete {
+        pair_id: String,
+        sender_device_id: String,
+        relative_path: String,
+    },
+    SyncDeleteAck {
+        pair_id: String,
+        ok: bool,
     },
     BenchmarkPing {
         nonce: u64,

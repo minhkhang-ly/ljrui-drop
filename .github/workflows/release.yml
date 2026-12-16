@@ -78,6 +78,7 @@ jobs:
         run: |
           mkdir -p release
           cp target/release/bundle/dmg/*.dmg release/LjruiDrop-macOS.dmg
+          (cd release && shasum -a 256 LjruiDrop-macOS.dmg > LjruiDrop-macOS.dmg.sha256)
 
       - name: Build Tauri bundle (Linux AppImage + deb)
         if: matrix.platform == 'linux'
@@ -89,6 +90,8 @@ jobs:
           mkdir -p release
           cp target/release/bundle/appimage/*.AppImage release/LjruiDrop-Linux.AppImage
           cp target/release/bundle/deb/*.deb release/LjruiDrop-Linux.deb
+          (cd release && sha256sum LjruiDrop-Linux.AppImage > LjruiDrop-Linux.AppImage.sha256)
+          (cd release && sha256sum LjruiDrop-Linux.deb > LjruiDrop-Linux.deb.sha256)
 
       - name: Upload platform artifacts
         uses: actions/upload-artifact@v4

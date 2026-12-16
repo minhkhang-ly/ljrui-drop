@@ -7,6 +7,8 @@ import { open } from "@tauri-apps/plugin-dialog";
 import {
   ArrowDownLeft,
   ArrowUpRight,
+  Bell,
+  BellOff,
   Check,
   Clipboard,
   Copy,
@@ -28,6 +30,7 @@ import {
   QrCode,
   RefreshCw,
   Scissors,
+  Search,
   Send,
   Settings,
   Shield,
@@ -38,6 +41,7 @@ import {
   Zap,
 } from "lucide-react";
 import { ClipboardView } from "./components/ClipboardView";
+import { CommandPalette } from "./components/CommandPalette";
 import { HistoryView } from "./components/HistoryView";
 import {
   AppUpdateModal,
@@ -46,6 +50,7 @@ import {
   PairingPinInputModal,
 } from "./components/Modals";
 import { OnboardingWizard } from "./components/OnboardingWizard";
+import { PeerChatDrawer } from "./components/PeerChatDrawer";
 import { SettingsView } from "./components/SettingsView";
 import { SpeedSparkline } from "./components/SpeedSparkline";
 import { WebDropModal } from "./components/WebDropModal";
@@ -65,9 +70,11 @@ import {
   type LanBenchmarkReport,
   type LanLinkInfo,
   type LicenseStatus,
+  type PeerChatMessage,
   type PeerInfo,
   type QuickTextNotice,
   type SecurityShieldStats,
+  type SyncActivityLog,
   type TransferHistoryItem,
   type TransferProgressEvent,
   type TrustedPeer,
@@ -80,12 +87,14 @@ const MAX_SPARKLINE_SAMPLES = 24;
 
 export default function App() {
   const [license, setLicense] = useState<LicenseStatus | null>(null);
-  const [appVersion, setAppVersion] = useState("1.6.0");
+  const [appVersion, setAppVersion] = useState("1.7.0");
   const [deviceInfo, setDeviceInfo] = useState<DeviceInfo | null>(null);
   const [peers, setPeers] = useState<PeerInfo[]>([]);
   const [selectedPeerIds, setSelectedPeerIds] = useState<string[]>([]);
   const [trustedPeers, setTrustedPeers] = useState<TrustedPeer[]>([]);
   const [incompleteTransfers, setIncompleteTransfers] = useState<IncompleteTransferInfo[]>([]);
+  const [syncActivityLogs, setSyncActivityLogs] = useState<SyncActivityLog[]>([]);
+  const [adaptiveStreams, setAdaptiveStreams] = useState<number>(4);
   const [activeTab, setActiveTab] = useState<Tab>("transfer");
   const [transfers, setTransfers] = useState<Record<string, TransferProgressEvent>>({});
   const [speedSeries, setSpeedSeries] = useState<Record<string, number[]>>({});
@@ -93,6 +102,7 @@ export default function App() {
   const [clipboardHistory, setClipboardHistory] = useState<ClipboardHistoryItem[]>([]);
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [isDragging, setIsDragging] = useState(false);
+  const [hoveredDropPeerId, setHoveredDropPeerId] = useState<string | null>(null);
   const [isMaximized, setIsMaximized] = useState(false);
   const [pendingContextPaths, setPendingContextPaths] = useState<string[]>([]);
   const [toast, setToast] = useState<{ kind: "info" | "error"; text: string } | null>(null);
@@ -103,6 +113,14 @@ export default function App() {
   const [connectingIp, setConnectingIp] = useState(false);
   const [firewallReady, setFirewallReady] = useState<boolean | null>(null);
   const [firewallBusy, setFirewallBusy] = useState(false);
+
+  // Command Palette & Per-Peer RAM Chat Drawer
+  const [showCommandPalette, setShowCommandPalette] = useState(false);
+  const [chatOpen, setChatOpen] = useState(false);
+  const [chatPeerId, setChatPeerId] = useState<string | null>(null);
+  const [chatByPeer, setChatByPeer] = useState<Record<string, PeerChatMessage[]>>({});
+  const [unreadChatByPeer, setUnreadChatByPeer] = useState<Record<string, number>>({});
+  const [suppressedOffers, setSuppressedOffers] = useState<IncomingOfferEvent[]>([]);
 
   // v1.4.0 Telemetry: Security Shield & LAN Link Speed Hint
   const [shieldStats, setShieldStats] = useState<SecurityShieldStats>({
@@ -146,8 +164,15 @@ export default function App() {
   selectedPeerIdsRef.current = selectedPeerIds;
   const peersRef = useRef<PeerInfo[]>([]);
   peersRef.current = peers;
+  const focusModeRef = useRef<boolean>(false);
+  focusModeRef.current = settings?.focus_mode ?? false;
   const soundEnabledRef = useRef<boolean>(true);
-  soundEnabledRef.current = settings?.sound_notifications ?? true;
+  soundEnabledRef.current = (settings?.sound_notifications ?? true) && !focusModeRef.current;
+  const chatOpenRef = useRef<boolean>(false);
+  chatOpenRef.current = chatOpen;
+  const chatPeerIdRef = useRef<string | null>(null);
+  chatPeerIdRef.current = chatPeerId;
+  const peerCardRefs = useRef<Record<string, HTMLDivElement | null>>({});
 
   function showToast(text: string, kind: "info" | "error" = "info") {
     setToast({ kind, text });
@@ -178,6 +203,8 @@ export default function App() {
           link,
           trusted,
           incomplete,
+          syncLogs,
+          streams,
         ] = await Promise.all([
           invoke<LicenseStatus>("get_license_status"),
           invoke<DeviceInfo>("get_device_info"),
@@ -193,6 +220,8 @@ export default function App() {
           invoke<LanLinkInfo | null>("get_lan_link_info").catch(() => null),
           invoke<TrustedPeer[]>("get_trusted_peers").catch(() => []),
           invoke<IncompleteTransferInfo[]>("get_incomplete_transfers").catch(() => []),
+          invoke<SyncActivityLog[]>("get_sync_activity_logs").catch(() => []),
+          invoke<number>("get_adaptive_streams").catch(() => 4),
         ]);
         setLicense(lic);
         setDeviceInfo(dev);
@@ -207,6 +236,8 @@ export default function App() {
         setLanLinkInfo(link);
         setTrustedPeers(trusted);
         setIncompleteTransfers(incomplete);
+        setSyncActivityLogs(syncLogs);
+        setAdaptiveStreams(streams);
         if (queued.length > 0) setPendingContextPaths(queued);
       } catch (err) {
         showToast(`Lỗi khởi tạo: ${String(err)}`, "error");
@@ -219,6 +250,18 @@ export default function App() {
         })
         .catch(() => {});
     })();
+  }, []);
+
+  // Global Ctrl+K / Cmd+K shortcut to open Command Palette
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setShowCommandPalette((prev) => !prev);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
   // Track window maximized state for custom Obsidian titlebar
@@ -328,9 +371,13 @@ export default function App() {
         ),
       );
       unsubs.push(
-        await listen<IncomingOfferEvent>("ljruidrop://incoming-offer", (e) =>
-          setIncomingOffer(e.payload),
-        ),
+        await listen<IncomingOfferEvent>("ljruidrop://incoming-offer", (e) => {
+          if (focusModeRef.current) {
+            setSuppressedOffers((prev) => [...prev, e.payload]);
+            return;
+          }
+          setIncomingOffer(e.payload);
+        }),
       );
       unsubs.push(
         await listen<TransferProgressEvent>("ljruidrop://transfer-progress", (e) => {
@@ -362,7 +409,27 @@ export default function App() {
         await listen<QuickTextNotice>("ljruidrop://quick-text-received", (e) => {
           if (soundEnabledRef.current) playNotificationSound();
           setReceivedNote(e.payload);
-          showToast(`Nhận ghi chú mới từ ${e.payload.peer_name}`);
+          const msg: PeerChatMessage = {
+            id: e.payload.transfer_id,
+            peer_id: e.payload.peer_id,
+            direction: "received",
+            sender_name: e.payload.peer_name,
+            text: e.payload.text,
+            timestamp: e.payload.timestamp,
+          };
+          setChatByPeer((prev) => ({
+            ...prev,
+            [e.payload.peer_id]: [...(prev[e.payload.peer_id] ?? []), msg],
+          }));
+          if (!chatOpenRef.current || chatPeerIdRef.current !== e.payload.peer_id) {
+            setUnreadChatByPeer((prev) => ({
+              ...prev,
+              [e.payload.peer_id]: (prev[e.payload.peer_id] ?? 0) + 1,
+            }));
+          }
+          if (!focusModeRef.current) {
+            showToast(`Nhận ghi chú mới từ ${e.payload.peer_name}`);
+          }
         }),
       );
       unsubs.push(
@@ -413,21 +480,59 @@ export default function App() {
         await listen<{ pair_id: string; rel_path: string }>(
           "ljruidrop://sync-file-received",
           (e) => {
-            showToast(`Live Sync: Đã cập nhật ${e.payload.rel_path}`);
+            if (!focusModeRef.current) {
+              showToast(`Live Sync: Đã cập nhật ${e.payload.rel_path}`);
+            }
           },
         ),
       );
+      unsubs.push(
+        await listen<SyncActivityLog[]>(
+          "ljruidrop://sync-activity-updated",
+          (e) => setSyncActivityLogs(e.payload),
+        ),
+      );
+
+      const hitTestSidebarPeer = (pos: { x: number; y: number } | undefined): string | null => {
+        if (!pos) return null;
+        const dpr = window.devicePixelRatio || 1;
+        const cssX = pos.x / dpr;
+        const cssY = pos.y / dpr;
+        for (const peer of peersRef.current) {
+          if (!peer.online) continue;
+          const el = peerCardRefs.current[peer.device_id];
+          if (!el) continue;
+          const rect = el.getBoundingClientRect();
+          if (cssX >= rect.left && cssX <= rect.right && cssY >= rect.top && cssY <= rect.bottom) {
+            return peer.device_id;
+          }
+        }
+        return null;
+      };
 
       // Native OS drag-drop (OS paths directly; never reads gigabyte files into JS RAM)
       const unlistenDrop = await getCurrentWebview().onDragDropEvent(async (event) => {
         if (event.payload.type === "over" || event.payload.type === "enter") {
           setIsDragging(true);
+          setHoveredDropPeerId(hitTestSidebarPeer(event.payload.position));
         } else if (event.payload.type === "leave") {
           setIsDragging(false);
+          setHoveredDropPeerId(null);
         } else if (event.payload.type === "drop") {
           setIsDragging(false);
+          const directPeerId = hitTestSidebarPeer(event.payload.position);
+          setHoveredDropPeerId(null);
           const droppedPaths = event.payload.paths;
           if (!droppedPaths || droppedPaths.length === 0) return;
+
+          if (directPeerId) {
+            const directPeer = peersRef.current.find((p) => p.device_id === directPeerId);
+            if (directPeer) {
+              showToast(`Đang gửi tới ${directPeer.alias || directPeer.device_name}`);
+            }
+            await triggerSendPaths([directPeerId], droppedPaths);
+            return;
+          }
 
           const targets = peersRef.current.filter(
             (p) => p.online && selectedPeerIdsRef.current.includes(p.device_id),
@@ -587,6 +692,27 @@ export default function App() {
       );
       const okCount = results.filter((r) => r.status === "fulfilled").length;
       if (okCount > 0) {
+        const nowTs = Math.floor(Date.now() / 1000);
+        setChatByPeer((prev) => {
+          const next = { ...prev };
+          selectedOnlinePeers.forEach((peer, idx) => {
+            const res = results[idx];
+            if (res?.status === "fulfilled") {
+              next[peer.device_id] = [
+                ...(next[peer.device_id] ?? []),
+                {
+                  id: res.value,
+                  peer_id: peer.device_id,
+                  direction: "sent",
+                  sender_name: deviceInfo?.device_name ?? "Tôi",
+                  text: trimmed,
+                  timestamp: nowTs,
+                },
+              ];
+            }
+          });
+          return next;
+        });
         setQuickNoteInput("");
         const targetLabel =
           selectedOnlinePeers.length === 1
@@ -597,6 +723,35 @@ export default function App() {
         const firstErr = results[0] as PromiseRejectedResult;
         showToast(`Gửi ghi chú thất bại: ${String(firstErr.reason)}`, "error");
       }
+    } finally {
+      setSendingNote(false);
+    }
+  }
+
+  function openPeerChat(peerId: string) {
+    setChatPeerId(peerId);
+    setUnreadChatByPeer((prev) => ({ ...prev, [peerId]: 0 }));
+    setChatOpen(true);
+  }
+
+  async function handleSendPeerChat(peerId: string, text: string) {
+    setSendingNote(true);
+    try {
+      const id = await invoke<string>("send_quick_text", { peerId, text });
+      const msg: PeerChatMessage = {
+        id,
+        peer_id: peerId,
+        direction: "sent",
+        sender_name: deviceInfo?.device_name ?? "Tôi",
+        text,
+        timestamp: Math.floor(Date.now() / 1000),
+      };
+      setChatByPeer((prev) => ({
+        ...prev,
+        [peerId]: [...(prev[peerId] ?? []), msg],
+      }));
+    } catch (err) {
+      showToast(`Gửi tin nhắn thất bại: ${String(err)}`, "error");
     } finally {
       setSendingNote(false);
     }
@@ -690,11 +845,26 @@ export default function App() {
     peerId: string,
     sizeMb: number,
   ): Promise<LanBenchmarkReport> {
-    return await invoke<LanBenchmarkReport>("run_lan_benchmark", {
+    const report = await invoke<LanBenchmarkReport>("run_lan_benchmark", {
       peerId,
       sizeMb,
-      streams: 4,
     });
+    const streams = await invoke<number>("get_adaptive_streams").catch(() => adaptiveStreams);
+    setAdaptiveStreams(streams);
+    return report;
+  }
+
+  async function handleRefreshSyncLogs() {
+    try {
+      const logs = await invoke<SyncActivityLog[]>("get_sync_activity_logs");
+      setSyncActivityLogs(logs);
+    } catch {}
+  }
+
+  async function handleToggleFocusMode() {
+    if (!settings) return;
+    const next = { ...settings, focus_mode: !settings.focus_mode };
+    await handleUpdateSettings(next);
   }
 
   async function handleStartRegionSnip() {
@@ -731,11 +901,12 @@ export default function App() {
     }
   }
 
-  async function handleRespondOffer(accept: boolean) {
+  async function handleRespondOffer(accept: boolean, skippedIndices: number[] = []) {
     if (!incomingOffer) return;
     await invoke("respond_to_offer", {
       transferId: incomingOffer.transfer_id,
       accept,
+      skippedFileIndices: skippedIndices,
     });
     setIncomingOffer(null);
   }
@@ -813,12 +984,17 @@ export default function App() {
     try {
       const ready = await invoke<AppUpdateReadyEvent>("download_github_update", {
         downloadUrl: githubUpdate.download_url,
+        assetName: githubUpdate.asset_name,
         expectedSha256: githubUpdate.expected_sha256,
         version: githubUpdate.latest_version,
       });
       setApplyingUpdate(true);
-      showToast(`Đã xác thực SHA-256 v${ready.version} — đang cài đặt & khởi động lại...`);
+      showToast(`Đã xác thực SHA-256 v${ready.version} — đang áp dụng bản cập nhật...`);
       await invoke("apply_staged_update", { stagedPath: ready.staged_path });
+      if (!ready.staged_path.toLowerCase().endsWith(".exe")) {
+        setApplyingUpdate(false);
+        showToast(`Đã mở gói cài đặt v${ready.version}`);
+      }
     } catch (err) {
       setApplyingUpdate(false);
       showToast(`Tải cập nhật thất bại: ${String(err)}`, "error");
@@ -885,7 +1061,11 @@ export default function App() {
       ]);
       setLocalIps(ips);
       setPeers(list);
-      if (link) setLanLinkInfo(link);
+      if (link) {
+        setLanLinkInfo(link);
+        const streams = await invoke<number>("get_adaptive_streams").catch(() => adaptiveStreams);
+        setAdaptiveStreams(streams);
+      }
     } catch (err) {
       showToast(`Lỗi quét lại mạng LAN: ${String(err)}`, "error");
     } finally {
@@ -963,6 +1143,55 @@ export default function App() {
 
         {/* Center/Right Live Telemetry Pills + Window Controls */}
         <div className="flex items-center gap-1.5">
+          {/* Quick Command Palette Trigger (Ctrl+K) */}
+          <button
+            type="button"
+            onClick={() => setShowCommandPalette(true)}
+            title="Bảng lệnh nhanh (Ctrl+K)"
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-slate-800 bg-slate-900/90 px-2.5 py-0.5 text-[10px] font-medium text-slate-300 transition hover:border-cyan-500/40 hover:text-cyan-200"
+          >
+            <Search className="h-3 w-3 text-[#00D4FF]" />
+            <span className="hidden sm:inline">Tìm nhanh</span>
+            <kbd className="rounded bg-slate-800 px-1 font-mono text-[9px] text-slate-400">
+              Ctrl+K
+            </kbd>
+          </button>
+
+          {/* Focus / Quiet Mode Toggle */}
+          <button
+            type="button"
+            onClick={() => void handleToggleFocusMode()}
+            title="Chế độ Tập trung: tắt popup & âm thanh khi thuyết trình"
+            className={`inline-flex cursor-pointer items-center gap-1 rounded-full border px-2.5 py-0.5 text-[10px] font-medium transition ${
+              settings?.focus_mode
+                ? "border-amber-500/45 bg-amber-500/15 text-amber-200"
+                : "border-slate-800 bg-slate-900/80 text-slate-400 hover:text-slate-200"
+            }`}
+          >
+            {settings?.focus_mode ? (
+              <BellOff className="h-3 w-3 text-amber-300" />
+            ) : (
+              <Bell className="h-3 w-3 text-slate-400" />
+            )}
+            <span className="hidden md:inline">
+              {settings?.focus_mode ? "Tập trung: Bật" : "Tập trung"}
+            </span>
+          </button>
+
+          {suppressedOffers.length > 0 && !incomingOffer && (
+            <button
+              type="button"
+              onClick={() => {
+                const [first, ...rest] = suppressedOffers;
+                setSuppressedOffers(rest);
+                setIncomingOffer(first);
+              }}
+              className="cursor-pointer rounded-full border border-cyan-500/40 bg-cyan-500/15 px-2.5 py-0.5 text-[10px] font-semibold text-cyan-200 hover:bg-cyan-500/25"
+            >
+              Chờ nhận ({suppressedOffers.length})
+            </button>
+          )}
+
           {/* Security Shield Counter */}
           <div
             title={shieldTooltip}
@@ -1178,14 +1407,35 @@ export default function App() {
             ) : (
               peers.map((peer) => {
                 const selected = selectedPeerIds.includes(peer.device_id);
+                const isDropTarget = hoveredDropPeerId === peer.device_id;
+                const unreadChat = unreadChatByPeer[peer.device_id] ?? 0;
                 return (
                   <div
                     key={peer.device_id}
+                    ref={(el) => {
+                      peerCardRefs.current[peer.device_id] = el;
+                    }}
                     onClick={() => togglePeerSelection(peer.device_id)}
+                    onDragOver={(e) => {
+                      if (!peer.online) return;
+                      e.preventDefault();
+                      setHoveredDropPeerId(peer.device_id);
+                    }}
+                    onDragLeave={() => {
+                      if (hoveredDropPeerId === peer.device_id) {
+                        setHoveredDropPeerId(null);
+                      }
+                    }}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      setHoveredDropPeerId(null);
+                    }}
                     className={`cursor-pointer rounded-xl border p-3 transition ${
-                      selected
-                        ? "border-[#00D4FF]/60 bg-cyan-500/10 shadow-[0_0_20px_rgba(0,212,255,0.12)]"
-                        : "border-slate-800/80 bg-[#0B101D]/80 hover:border-slate-700"
+                      isDropTarget
+                        ? "border-emerald-400 bg-emerald-500/15 shadow-[0_0_24px_rgba(16,185,129,0.25)]"
+                        : selected
+                          ? "border-[#00D4FF]/60 bg-cyan-500/10 shadow-[0_0_20px_rgba(0,212,255,0.12)]"
+                          : "border-slate-800/80 bg-[#0B101D]/80 hover:border-slate-700"
                     }`}
                   >
                     <div className="flex items-start justify-between gap-2">
@@ -1215,40 +1465,62 @@ export default function App() {
                             </p>
                           </div>
                           <p className="font-mono text-[11px] text-slate-400">
-                            {peer.ip}:{peer.tcp_port}
+                            {isDropTarget
+                              ? "Thả để gửi ngay tới máy này!"
+                              : `${peer.ip}:${peer.tcp_port}`}
                           </p>
                         </div>
                       </div>
 
-                      {!peer.is_trusted && (
-                        <div className="flex shrink-0 items-center gap-1">
-                          {settings?.strict_tofu && (
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void handleTrustPeerDirect(peer);
-                              }}
-                              title="Ghim khóa Ed25519 trực tiếp"
-                              className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-emerald-500/20 px-2 py-1 text-[11px] font-medium text-emerald-300 transition hover:bg-emerald-500/30"
-                            >
-                              <Pin className="h-3 w-3" />
-                              Ghim
-                            </button>
-                          )}
+                      <div className="flex shrink-0 items-center gap-1">
+                        {peer.online && (
                           <button
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation();
-                              handleRequestPairing(peer);
+                              openPeerChat(peer.device_id);
                             }}
-                            className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-[#2563EB] px-2 py-1 text-[11px] font-medium text-white transition hover:bg-blue-500"
+                            title="Mở hộp thoại Chat E2EE"
+                            className="relative cursor-pointer rounded-lg bg-slate-800/90 p-1.5 text-violet-300 transition hover:bg-violet-500/20 hover:text-violet-200"
                           >
-                            <Link2 className="h-3 w-3" />
-                            Ghép đôi
+                            <MessageSquareText className="h-3.5 w-3.5" />
+                            {unreadChat > 0 && (
+                              <span className="absolute -top-1 -right-1 flex h-3.5 min-w-[14px] items-center justify-center rounded-full bg-rose-500 px-1 text-[9px] font-bold text-white">
+                                {unreadChat}
+                              </span>
+                            )}
                           </button>
-                        </div>
-                      )}
+                        )}
+                        {!peer.is_trusted && (
+                          <>
+                            {settings?.strict_tofu && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void handleTrustPeerDirect(peer);
+                                }}
+                                title="Ghim khóa Ed25519 trực tiếp"
+                                className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-emerald-500/20 px-2 py-1 text-[11px] font-medium text-emerald-300 transition hover:bg-emerald-500/30"
+                              >
+                                <Pin className="h-3 w-3" />
+                                Ghim
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleRequestPairing(peer);
+                              }}
+                              className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-[#2563EB] px-2 py-1 text-[11px] font-medium text-white transition hover:bg-blue-500"
+                            >
+                              <Link2 className="h-3 w-3" />
+                              Ghép đôi
+                            </button>
+                          </>
+                        )}
+                      </div>
                     </div>
                     {peer.is_trusted && (
                       <div className="mt-2 inline-flex items-center gap-1 rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
@@ -1426,7 +1698,7 @@ export default function App() {
                           : "Chọn thiết bị ở cột trái, sau đó kéo-thả tệp/thư mục vào đây"}
                   </h2>
                   <p className="mt-0.5 text-xs text-slate-400">
-                    4 luồng TCP song song • Smart Bypass LZ4 • Session Rekey mỗi 1 GB • BLAKE3
+                    {adaptiveStreams} luồng TCP thích ứng • Smart Bypass LZ4 • Session Rekey mỗi 1 GB • BLAKE3
                   </p>
 
                   <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
@@ -1496,6 +1768,19 @@ export default function App() {
                     >
                       <Send className="h-3.5 w-3.5" />
                       Gửi Note
+                    </button>
+                    <button
+                      type="button"
+                      disabled={selectedOnlinePeers.length === 0 && peers.filter((p) => p.online).length === 0}
+                      onClick={() => {
+                        const target =
+                          selectedOnlinePeers[0] ?? peers.find((p) => p.online);
+                        if (target) openPeerChat(target.device_id);
+                      }}
+                      className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border border-violet-500/30 bg-violet-500/10 px-2.5 py-1.5 text-xs font-medium text-violet-200 transition hover:bg-violet-500/20 disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      <MessageSquareText className="h-3.5 w-3.5" />
+                      Chat E2EE
                     </button>
                   </form>
 
@@ -1701,6 +1986,7 @@ export default function App() {
                 peers={peers}
                 selectedPeers={selectedPeers}
                 trustedPeers={trustedPeers}
+                syncActivityLogs={syncActivityLogs}
                 pushingUpdate={pushingUpdate}
                 githubUpdate={githubUpdate}
                 checkingGithubUpdate={checkingGithubUpdate}
@@ -1715,6 +2001,7 @@ export default function App() {
                 onRemoveTrustedPeer={handleRemoveTrustedPeer}
                 onUpdateTrustedPeerRules={handleUpdateTrustedPeerRules}
                 onTriggerFolderSync={handleTriggerFolderSync}
+                onRefreshSyncLogs={handleRefreshSyncLogs}
                 onRunLanBenchmark={handleRunLanBenchmark}
                 onOpenDownloadFolder={handleOpenFolder}
                 onOpenExternalUrl={handleOpenExternalUrl}
@@ -1764,6 +2051,67 @@ export default function App() {
           onDismiss={() => setPendingUpdate(null)}
         />
       )}
+
+      <CommandPalette
+        open={showCommandPalette}
+        peers={peers}
+        focusMode={settings?.focus_mode ?? false}
+        onClose={() => setShowCommandPalette(false)}
+        onSelectPeer={(peerId) => {
+          setSelectedPeerIds([peerId]);
+          setActiveTab("transfer");
+        }}
+        onOpenChat={(peerId) => openPeerChat(peerId)}
+        onPickFiles={() => void pickAndSend(false)}
+        onPickFolder={() => void pickAndSend(true)}
+        onSendClipboard={() => void handleSendClipboard()}
+        onStartSnip={() => void handleStartRegionSnip()}
+        onOpenWebDrop={() => setShowWebDrop(true)}
+        onTriggerSyncAll={() => void handleTriggerFolderSync()}
+        onRunBenchmark={() => {
+          const target = selectedOnlinePeers[0] ?? peers.find((p) => p.online);
+          setActiveTab("settings");
+          if (target) {
+            void handleRunLanBenchmark(target.device_id, 128)
+              .then((r) =>
+                showToast(
+                  `Benchmark (${r.peer_name}): ${r.throughput_mb_s.toFixed(1)} MB/s • RTT ${r.latency_ms.toFixed(1)} ms`,
+                ),
+              )
+              .catch((err) => showToast(`Lỗi đo LAN: ${String(err)}`, "error"));
+          } else {
+            showToast("Chưa có thiết bị online để đo LAN", "error");
+          }
+        }}
+        onToggleFocusMode={() => void handleToggleFocusMode()}
+        onRescanPeers={() => void handleRescanPeers()}
+        onSwitchTab={(tab) => setActiveTab(tab)}
+      />
+
+      <PeerChatDrawer
+        open={chatOpen}
+        peer={
+          peers.find((p) => p.device_id === chatPeerId) ??
+          selectedOnlinePeers[0] ??
+          peers.find((p) => p.online) ??
+          null
+        }
+        onlinePeers={peers.filter((p) => p.online)}
+        messages={
+          chatByPeer[
+            chatPeerId ?? selectedOnlinePeers[0]?.device_id ?? peers.find((p) => p.online)?.device_id ?? ""
+          ] ?? []
+        }
+        sending={sendingNote}
+        onClose={() => setChatOpen(false)}
+        onSelectPeer={(peerId) => openPeerChat(peerId)}
+        onSendMessage={handleSendPeerChat}
+        onClearPeerChat={(peerId) =>
+          setChatByPeer((prev) => ({ ...prev, [peerId]: [] }))
+        }
+        onOpenExternalUrl={(url) => void handleOpenExternalUrl(url)}
+        onNotify={showToast}
+      />
 
       {/* Toast */}
       {toast && (

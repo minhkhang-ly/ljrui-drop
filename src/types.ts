@@ -52,6 +52,24 @@ export interface SyncPairConfig {
   peer_name: string;
   enabled: boolean;
   ignore_patterns: string[];
+  sync_deletes: boolean;
+}
+
+export interface SyncActivityLog {
+  timestamp: number;
+  pair_id: string;
+  action: "sent" | "received" | "deleted" | "conflict" | string;
+  rel_path: string;
+  detail: string;
+}
+
+export interface PeerChatMessage {
+  id: string;
+  peer_id: string;
+  direction: "sent" | "received";
+  sender_name: string;
+  text: string;
+  timestamp: number;
 }
 
 export interface PendingSnipImage {
@@ -184,6 +202,7 @@ export interface AppSettings {
   room_passphrase: string;
   strict_tofu: boolean;
   sync_pairs: SyncPairConfig[];
+  focus_mode: boolean;
 }
 
 export interface ClipboardNotice {

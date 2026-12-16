@@ -1,32 +1,63 @@
 use crate::state::SyncPairConfig;
-use core_transfer::engine::{SyncTargetHandler, TransferEngine};
-use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::Read;
+use core_transfer::discovery::now_unix;
+use core_transfer::engine::{compute_file_blake3, SyncTargetHandler, TransferEngine};
+use core_transfer::sanitize::sanitize_relative_path;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::UNIX_EPOCH;
 use walkdir::WalkDir;
 
+const MAX_SYNC_ACTIVITY_LOGS: usize = 30;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncActivityLog {
+    pub timestamp: u64,
+    pub pair_id: String,
+    pub action: String, // "sent" | "received" | "deleted" | "conflict"
+    pub rel_path: String,
+    pub detail: String,
+}
+
+#[derive(Default)]
+pub struct SyncScanResult {
+    /// `(full_path, rel_path, previous_base_hash_hex)`
+    pub to_send: Vec<(PathBuf, String, Option<String>)>,
+    /// Relative paths deleted locally since previous scan
+    pub deleted_paths: Vec<String>,
+}
+
 #[derive(Default)]
 pub struct SyncStateTracker {
-    /// `(pair_id, rel_path) -> (size, mtime_secs, blake3_hash)`
-    pub files: HashMap<(String, String), (u64, u64, [u8; 32])>,
+    /// `(pair_id, rel_path) -> (size, mtime_nanos, blake3_hash)`
+    pub files: HashMap<(String, String), (u64, u128, [u8; 32])>,
     /// `(pair_id, rel_path) -> blake3_hash` recently written by incoming sync (suppress echo back)
     pub echo_suppress: HashMap<(String, String), [u8; 32]>,
+    /// `(pair_id, rel_path)` recently deleted by incoming sync (suppress delete echo back)
+    pub echo_suppress_deletes: HashSet<(String, String)>,
     pub seeded_pairs: HashSet<String>,
 }
 
 impl SyncStateTracker {
     pub fn record_echo_suppress(&mut self, pair_id: &str, rel_path: &str, hash: [u8; 32]) {
-        self.echo_suppress
-            .insert((pair_id.to_string(), rel_path.to_string()), hash);
+        let key = (pair_id.to_string(), rel_path.to_string());
+        self.echo_suppress_deletes.remove(&key);
+        self.echo_suppress.insert(key, hash);
     }
 
-    pub fn scan_pair(&mut self, pair: &SyncPairConfig, force_all: bool) -> Vec<(PathBuf, String)> {
+    pub fn record_delete_echo_suppress(&mut self, pair_id: &str, rel_path: &str) {
+        let key = (pair_id.to_string(), rel_path.to_string());
+        self.echo_suppress.remove(&key);
+        self.files.remove(&key);
+        self.echo_suppress_deletes.insert(key);
+    }
+
+    pub fn scan_pair(&mut self, pair: &SyncPairConfig, force_all: bool) -> SyncScanResult {
         let root = Path::new(&pair.local_dir);
         if !pair.enabled || !root.is_dir() {
-            return Vec::new();
+            return SyncScanResult::default();
         }
 
         let is_first_seed = !self.seeded_pairs.contains(&pair.id);
@@ -53,11 +84,12 @@ impl SyncStateTracker {
                 .modified()
                 .ok()
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
+                .map(|d| d.as_nanos())
                 .unwrap_or(0);
 
             let key = (pair.id.clone(), rel_str.clone());
             present_keys.insert(key.clone());
+            self.echo_suppress_deletes.remove(&key);
 
             if !force_all {
                 if let Some(&(prev_size, prev_mtime, _)) = self.files.get(&key) {
@@ -79,6 +111,7 @@ impl SyncStateTracker {
                 }
             }
 
+            let prev_hash_hex = self.files.get(&key).map(|&(_, _, h)| hex::encode(h));
             let changed = match self.files.get(&key) {
                 Some(&(_, _, prev_hash)) => force_all || prev_hash != hash,
                 None => true,
@@ -87,7 +120,21 @@ impl SyncStateTracker {
             self.files.insert(key, (size, mtime, hash));
 
             if changed && (!is_first_seed || force_all) {
-                to_send.push((entry.path().to_path_buf(), rel_str));
+                to_send.push((entry.path().to_path_buf(), rel_str, prev_hash_hex));
+            }
+        }
+
+        let mut deleted_paths = Vec::new();
+        if !is_first_seed {
+            for (pid, rel) in self.files.keys() {
+                if pid == &pair.id && !present_keys.contains(&(pid.clone(), rel.clone())) {
+                    if !self
+                        .echo_suppress_deletes
+                        .remove(&(pair.id.clone(), rel.clone()))
+                    {
+                        deleted_paths.push(rel.clone());
+                    }
+                }
             }
         }
 
@@ -95,7 +142,10 @@ impl SyncStateTracker {
         self.files.retain(|k, _| k.0 != pair.id || present_keys.contains(k));
         self.seeded_pairs.insert(pair.id.clone());
 
-        to_send
+        SyncScanResult {
+            to_send,
+            deleted_paths,
+        }
     }
 }
 
@@ -133,23 +183,11 @@ pub fn is_sync_ignored(rel_path: &str, patterns: &[String]) -> bool {
     false
 }
 
-fn compute_file_blake3(path: &Path) -> std::io::Result<[u8; 32]> {
-    let mut file = File::open(path)?;
-    let mut hasher = blake3::Hasher::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(*hasher.finalize().as_bytes())
-}
-
 pub struct SyncRuntime {
     pairs: RwLock<Vec<SyncPairConfig>>,
     tracker: Mutex<SyncStateTracker>,
+    activity_logs: RwLock<VecDeque<SyncActivityLog>>,
+    on_activity: RwLock<Option<Arc<dyn Fn(Vec<SyncActivityLog>) + Send + Sync>>>,
     engine: TransferEngine,
 }
 
@@ -158,8 +196,38 @@ impl SyncRuntime {
         Self {
             pairs: RwLock::new(initial_pairs),
             tracker: Mutex::new(SyncStateTracker::default()),
+            activity_logs: RwLock::new(VecDeque::with_capacity(MAX_SYNC_ACTIVITY_LOGS)),
+            on_activity: RwLock::new(None),
             engine,
         }
+    }
+
+    pub fn set_on_activity(&self, cb: Arc<dyn Fn(Vec<SyncActivityLog>) + Send + Sync>) {
+        *self.on_activity.write().unwrap() = Some(cb);
+    }
+
+    pub fn record_activity(&self, pair_id: &str, action: &str, rel_path: &str, detail: String) {
+        let snapshot = {
+            let mut logs = self.activity_logs.write().unwrap();
+            logs.push_front(SyncActivityLog {
+                timestamp: now_unix(),
+                pair_id: pair_id.to_string(),
+                action: action.to_string(),
+                rel_path: rel_path.to_string(),
+                detail,
+            });
+            while logs.len() > MAX_SYNC_ACTIVITY_LOGS {
+                logs.pop_back();
+            }
+            logs.iter().cloned().collect::<Vec<_>>()
+        };
+        if let Some(cb) = self.on_activity.read().unwrap().as_ref() {
+            cb(snapshot);
+        }
+    }
+
+    pub fn get_activity_logs(&self) -> Vec<SyncActivityLog> {
+        self.activity_logs.read().unwrap().iter().cloned().collect()
     }
 
     pub fn set_pairs(&self, next_pairs: Vec<SyncPairConfig>) {
@@ -171,9 +239,12 @@ impl SyncRuntime {
         tracker
             .echo_suppress
             .retain(|(id, _), _| active_ids.contains(id));
+        tracker
+            .echo_suppress_deletes
+            .retain(|(id, _)| active_ids.contains(id));
     }
 
-    pub async fn run_scan(&self, target_pair_id: Option<&str>, force_all: bool) -> usize {
+    pub async fn run_scan(self: &Arc<Self>, target_pair_id: Option<&str>, force_all: bool) -> usize {
         let pairs: Vec<SyncPairConfig> = {
             let guard = self.pairs.read().unwrap();
             guard
@@ -198,28 +269,70 @@ impl SyncRuntime {
                 continue;
             };
             let peer_id = peer.device_id.clone();
+            let peer_display = peer.alias.clone().unwrap_or_else(|| peer.device_name.clone());
             let root = PathBuf::from(&pair.local_dir);
             if !root.is_dir() {
                 let _ = fs::create_dir_all(&root);
                 continue;
             }
 
-            let pending = {
+            let scan = {
                 let mut tracker = self.tracker.lock().unwrap();
                 tracker.scan_pair(&pair, force_all)
             };
 
-            for (full_path, _) in pending {
+            for (full_path, rel_path, base_hash_hex) in scan.to_send {
                 let eng = self.engine.clone();
+                let rt = self.clone();
                 let pid = peer_id.clone();
+                let pname = peer_display.clone();
                 let pair_id = pair.id.clone();
                 let root_c = root.clone();
                 dispatched += 1;
                 tokio::spawn(async move {
-                    if let Err(err) = eng.send_sync_file(&pid, &pair_id, &root_c, &full_path).await {
-                        tracing::debug!("Sync send_sync_file failed: {}", err);
+                    match eng
+                        .send_sync_file(&pid, &pair_id, &root_c, &full_path, base_hash_hex)
+                        .await
+                    {
+                        Ok(_) => {
+                            rt.record_activity(
+                                &pair_id,
+                                "sent",
+                                &rel_path,
+                                format!("Đã gửi sang {}", pname),
+                            );
+                        }
+                        Err(err) => {
+                            tracing::debug!("Sync send_sync_file failed: {}", err);
+                        }
                     }
                 });
+            }
+
+            if pair.sync_deletes {
+                for rel_path in scan.deleted_paths {
+                    let eng = self.engine.clone();
+                    let rt = self.clone();
+                    let pid = peer_id.clone();
+                    let pname = peer_display.clone();
+                    let pair_id = pair.id.clone();
+                    dispatched += 1;
+                    tokio::spawn(async move {
+                        match eng.send_sync_delete(&pid, &pair_id, &rel_path).await {
+                            Ok(()) => {
+                                rt.record_activity(
+                                    &pair_id,
+                                    "deleted",
+                                    &rel_path,
+                                    format!("Đã đồng bộ xóa sang {}", pname),
+                                );
+                            }
+                            Err(err) => {
+                                tracing::debug!("Sync send_sync_delete failed: {}", err);
+                            }
+                        }
+                    });
+                }
             }
         }
 
@@ -228,7 +341,13 @@ impl SyncRuntime {
 }
 
 impl SyncTargetHandler for SyncRuntime {
-    fn resolve_dest_path(&self, pair_id: &str, peer_id: &str, rel_path: &str) -> Option<PathBuf> {
+    fn resolve_dest_path(
+        &self,
+        pair_id: &str,
+        peer_id: &str,
+        rel_path: &str,
+        _base_hash_hex: Option<&str>,
+    ) -> Option<PathBuf> {
         let guard = self.pairs.read().unwrap();
         let pair = guard
             .iter()
@@ -246,8 +365,73 @@ impl SyncTargetHandler for SyncRuntime {
         _dest_path: &Path,
         blake3_hash: [u8; 32],
     ) {
-        let mut tracker = self.tracker.lock().unwrap();
-        tracker.record_echo_suppress(pair_id, rel_path, blake3_hash);
+        {
+            let mut tracker = self.tracker.lock().unwrap();
+            tracker.record_echo_suppress(pair_id, rel_path, blake3_hash);
+        }
+        let peer_name = self
+            .pairs
+            .read()
+            .unwrap()
+            .iter()
+            .find(|p| p.id == pair_id)
+            .map(|p| p.peer_name.clone())
+            .unwrap_or_else(|| "Peer".to_string());
+        self.record_activity(
+            pair_id,
+            "received",
+            rel_path,
+            format!("Đã nhận từ {}", peer_name),
+        );
+    }
+
+    fn on_sync_conflict(&self, pair_id: &str, rel_path: &str, backup_path: &Path) {
+        let backup_name = backup_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("conflict");
+        self.record_activity(
+            pair_id,
+            "conflict",
+            rel_path,
+            format!("Đã giữ bản sao xung đột: {}", backup_name),
+        );
+    }
+
+    fn on_sync_delete_received(&self, pair_id: &str, peer_id: &str, rel_path: &str) {
+        let Ok(clean_rel) = sanitize_relative_path(rel_path) else {
+            return;
+        };
+        let pair_opt = {
+            let guard = self.pairs.read().unwrap();
+            guard
+                .iter()
+                .find(|p| p.enabled && p.sync_deletes && p.id == pair_id && p.peer_id == peer_id)
+                .cloned()
+        };
+        let Some(pair) = pair_opt else {
+            return;
+        };
+        if is_sync_ignored(rel_path, &pair.ignore_patterns) {
+            return;
+        }
+
+        {
+            let mut tracker = self.tracker.lock().unwrap();
+            tracker.record_delete_echo_suppress(pair_id, rel_path);
+        }
+
+        let target = PathBuf::from(&pair.local_dir).join(&clean_rel);
+        if target.is_file() {
+            if fs::remove_file(&target).is_ok() {
+                self.record_activity(
+                    pair_id,
+                    "deleted",
+                    rel_path,
+                    format!("Đã xóa theo yêu cầu từ {}", pair.peer_name),
+                );
+            }
+        }
     }
 }
 
@@ -270,7 +454,7 @@ mod tests {
     }
 
     #[test]
-    fn sync_tracker_detects_changes_and_suppresses_echo() {
+    fn sync_tracker_detects_changes_deletes_and_suppresses_echo() {
         let dir = std::env::temp_dir().join(format!("ljruidrop_sync_test_{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         let f_existing = dir.join("existing.txt");
@@ -283,11 +467,14 @@ mod tests {
             peer_name: "Peer".to_string(),
             enabled: true,
             ignore_patterns: default_sync_ignores(),
+            sync_deletes: true,
         };
 
         let mut tracker = SyncStateTracker::default();
         // First scan seeds existing files without blasting on startup
-        assert!(tracker.scan_pair(&pair, false).is_empty());
+        let seed_scan = tracker.scan_pair(&pair, false);
+        assert!(seed_scan.to_send.is_empty());
+        assert!(seed_scan.deleted_paths.is_empty());
 
         // Echo-suppressed write from remote peer is NOT sent back
         let incoming = dir.join("from_peer.txt");
@@ -295,14 +482,37 @@ mod tests {
         fs::write(&incoming, payload).unwrap();
         let hash = *blake3::hash(payload).as_bytes();
         tracker.record_echo_suppress("p1", "from_peer.txt", hash);
-        assert!(tracker.scan_pair(&pair, false).is_empty());
+        let after_echo = tracker.scan_pair(&pair, false);
+        assert!(after_echo.to_send.is_empty());
 
-        // Local modification triggers outbound sync
+        // Local modification triggers outbound sync with base hash
         let f_new = dir.join("local_edit.txt");
         fs::write(&f_new, b"hello").unwrap();
         let pending = tracker.scan_pair(&pair, false);
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].1, "local_edit.txt");
+        assert_eq!(pending.to_send.len(), 1);
+        assert_eq!(pending.to_send[0].1, "local_edit.txt");
+        assert!(pending.to_send[0].2.is_none());
+
+        // Updating an existing file captures previous base hash
+        fs::write(&f_existing, b"v2-updated").unwrap();
+        let edit_scan = tracker.scan_pair(&pair, false);
+        assert_eq!(edit_scan.to_send.len(), 1);
+        assert_eq!(edit_scan.to_send[0].1, "existing.txt");
+        assert_eq!(
+            edit_scan.to_send[0].2.as_deref(),
+            Some(hex::encode(blake3::hash(b"v1").as_bytes()).as_str())
+        );
+
+        // Local deletion reports deleted_paths
+        fs::remove_file(&f_new).unwrap();
+        let del_scan = tracker.scan_pair(&pair, false);
+        assert_eq!(del_scan.deleted_paths, vec!["local_edit.txt".to_string()]);
+
+        // Echo-suppressed deletion from remote does NOT bounce back
+        fs::remove_file(&incoming).unwrap();
+        tracker.record_delete_echo_suppress("p1", "from_peer.txt");
+        let echo_del_scan = tracker.scan_pair(&pair, false);
+        assert!(echo_del_scan.deleted_paths.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

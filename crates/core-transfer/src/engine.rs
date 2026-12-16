@@ -2,7 +2,7 @@ use crate::discovery::{now_unix, spawn_discovery, PeerInfo, PeerRegistry, Recent
 use crate::pairing::{TrustedPeer, TrustedPeerStore};
 use crate::protocol::{
     should_bypass_lz4, ChunkFrame, EncryptedStream, FileOffer, Frame, WireMessage, CHUNK_SIZE,
-    MAX_CLIPBOARD_BYTES, MAX_PARALLEL_STREAMS, PARALLEL_THRESHOLD,
+    DEFAULT_PARALLEL_STREAMS, MAX_CLIPBOARD_BYTES, MAX_PARALLEL_STREAMS, PARALLEL_THRESHOLD,
 };
 use crate::sanitize::{sanitize_relative_path, unique_dest_path};
 use crate::TransferError;
@@ -14,7 +14,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::{TcpListener, TcpStream};
@@ -220,7 +220,13 @@ pub struct LanBenchmarkReport {
 }
 
 pub trait SyncTargetHandler: Send + Sync {
-    fn resolve_dest_path(&self, pair_id: &str, peer_id: &str, rel_path: &str) -> Option<PathBuf>;
+    fn resolve_dest_path(
+        &self,
+        pair_id: &str,
+        peer_id: &str,
+        rel_path: &str,
+        base_hash_hex: Option<&str>,
+    ) -> Option<PathBuf>;
     fn on_sync_file_received(
         &self,
         pair_id: &str,
@@ -228,6 +234,8 @@ pub trait SyncTargetHandler: Send + Sync {
         dest_path: &Path,
         blake3_hash: [u8; 32],
     );
+    fn on_sync_conflict(&self, _pair_id: &str, _rel_path: &str, _backup_path: &Path) {}
+    fn on_sync_delete_received(&self, _pair_id: &str, _peer_id: &str, _rel_path: &str) {}
 }
 
 #[derive(Debug, Clone)]
@@ -374,6 +382,7 @@ struct FileReceiveTarget {
     legacy_meta_path: PathBuf,
     size: u64,
     total_chunks: u32,
+    skipped: bool,
     received_chunks: HashSet<u32>,
     chunk_blake3: HashMap<u32, String>,
 }
@@ -476,6 +485,12 @@ struct UpdateOfferMeta {
     sha256: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct OfferDecision {
+    pub accept: bool,
+    pub skipped_file_indices: Vec<u32>,
+}
+
 struct ReceiveSessionState {
     transfer_id: String,
     session_token: String,
@@ -487,6 +502,7 @@ struct ReceiveSessionState {
     is_app_update: bool,
     update_sha256: Option<String>,
     sync_pair_id: Option<String>,
+    sync_base_hash: Option<String>,
     display_name: String,
     file_count: usize,
     total_bytes: u64,
@@ -509,11 +525,12 @@ struct EngineInner {
     download_dir: RwLock<PathBuf>,
     auto_accept: AtomicBool,
     max_bandwidth_mbps: Arc<AtomicU64>,
+    preferred_parallel_streams: AtomicU8,
     organize_by_date: AtomicBool,
     security_shield: Arc<SecurityShield>,
     sync_handler: RwLock<Option<Arc<dyn SyncTargetHandler>>>,
     events: broadcast::Sender<TransferEvent>,
-    pending_offers: Mutex<HashMap<String, oneshot::Sender<bool>>>,
+    pending_offers: Mutex<HashMap<String, oneshot::Sender<OfferDecision>>>,
     active_receives: Mutex<HashMap<String, Arc<ReceiveSessionState>>>,
     active_controls: Mutex<HashMap<String, Arc<ActiveTransferControl>>>,
     tcp_port: u16,
@@ -564,6 +581,7 @@ impl TransferEngine {
                 download_dir: RwLock::new(config.download_dir.clone()),
                 auto_accept: AtomicBool::new(config.auto_accept),
                 max_bandwidth_mbps: Arc::new(AtomicU64::new(config.max_bandwidth_mbps)),
+                preferred_parallel_streams: AtomicU8::new(DEFAULT_PARALLEL_STREAMS),
                 organize_by_date: AtomicBool::new(config.organize_by_date),
                 security_shield: security_shield.clone(),
                 sync_handler: RwLock::new(None),
@@ -791,6 +809,50 @@ impl TransferEngine {
 
     pub fn max_bandwidth_mbps(&self) -> u64 {
         self.inner.max_bandwidth_mbps.load(Ordering::Relaxed)
+    }
+
+    pub fn preferred_parallel_streams(&self) -> u8 {
+        self.inner
+            .preferred_parallel_streams
+            .load(Ordering::Relaxed)
+            .clamp(2, MAX_PARALLEL_STREAMS as u8)
+    }
+
+    pub fn set_preferred_parallel_streams(&self, streams: u8) {
+        let clamped = streams.clamp(2, MAX_PARALLEL_STREAMS as u8);
+        self.inner
+            .preferred_parallel_streams
+            .store(clamped, Ordering::Relaxed);
+    }
+
+    /// Adapts parallel TCP stream count (2..=8) based on reported LAN link speed and medium.
+    pub fn adapt_parallel_streams_from_link(&self, link_speed_mbps: u64, is_wifi: bool) -> u8 {
+        let target = if is_wifi && link_speed_mbps > 0 && link_speed_mbps < 150 {
+            2
+        } else if link_speed_mbps >= 2500 {
+            8
+        } else if link_speed_mbps >= 1000 {
+            6
+        } else {
+            4
+        };
+        self.set_preferred_parallel_streams(target);
+        self.preferred_parallel_streams()
+    }
+
+    /// Adapts parallel TCP stream count (2..=8) from measured LAN benchmark throughput.
+    pub fn adapt_parallel_streams_from_benchmark(&self, throughput_mb_s: f64) -> u8 {
+        let target = if throughput_mb_s >= 180.0 {
+            8
+        } else if throughput_mb_s > 80.0 {
+            6
+        } else if throughput_mb_s < 18.0 {
+            2
+        } else {
+            4
+        };
+        self.set_preferred_parallel_streams(target);
+        self.preferred_parallel_streams()
     }
 
     pub fn set_organize_by_date(&self, enabled: bool) {
@@ -1031,10 +1093,18 @@ impl TransferEngine {
         Ok(())
     }
 
-    pub async fn respond_to_offer(&self, transfer_id: &str, accept: bool) -> bool {
+    pub async fn respond_to_offer(
+        &self,
+        transfer_id: &str,
+        accept: bool,
+        skipped_file_indices: Vec<u32>,
+    ) -> bool {
         let tx = self.inner.pending_offers.lock().await.remove(transfer_id);
         if let Some(sender) = tx {
-            let _ = sender.send(accept);
+            let _ = sender.send(OfferDecision {
+                accept,
+                skipped_file_indices,
+            });
             true
         } else {
             false
@@ -1234,7 +1304,7 @@ impl TransferEngine {
 
         let has_large_file = expanded.iter().any(|(_, _, sz)| *sz > PARALLEL_THRESHOLD);
         let parallel_streams: u8 = if has_large_file {
-            MAX_PARALLEL_STREAMS as u8
+            self.preferred_parallel_streams()
         } else {
             1
         };
@@ -1256,6 +1326,7 @@ impl TransferEngine {
                 total_bytes,
                 parallel_streams,
                 transfer_control,
+                None,
                 None,
                 None,
             )
@@ -1324,7 +1395,7 @@ impl TransferEngine {
             total_chunks: compute_total_chunks(size, CHUNK_SIZE as u32),
         }];
         let parallel_streams: u8 = if size > PARALLEL_THRESHOLD {
-            MAX_PARALLEL_STREAMS as u8
+            self.preferred_parallel_streams()
         } else {
             1
         };
@@ -1348,6 +1419,7 @@ impl TransferEngine {
                 transfer_control,
                 Some(UpdateOfferMeta { version, sha256 }),
                 None,
+                None,
             )
             .await;
 
@@ -1362,6 +1434,7 @@ impl TransferEngine {
         sync_pair_id: &str,
         root_dir: &Path,
         full_path: &Path,
+        base_hash_hex: Option<String>,
     ) -> Result<String, TransferError> {
         let peer = self
             .inner
@@ -1387,7 +1460,7 @@ impl TransferEngine {
             total_chunks: compute_total_chunks(size, CHUNK_SIZE as u32),
         }];
         let parallel_streams: u8 = if size > PARALLEL_THRESHOLD {
-            MAX_PARALLEL_STREAMS as u8
+            self.preferred_parallel_streams()
         } else {
             1
         };
@@ -1410,11 +1483,43 @@ impl TransferEngine {
                 transfer_control,
                 None,
                 Some(sync_pair_id.to_string()),
+                base_hash_hex,
             )
             .await;
 
         self.inner.active_controls.lock().await.remove(&transfer_id);
         result.map(|_| transfer_id)
+    }
+
+    /// Notifies a trusted peer to delete a file belonging to a Live Folder Sync pair.
+    pub async fn send_sync_delete(
+        &self,
+        peer_id: &str,
+        pair_id: &str,
+        rel_path: &str,
+    ) -> Result<(), TransferError> {
+        sanitize_relative_path(rel_path)?;
+        let peer = self
+            .inner
+            .peers
+            .get(peer_id)
+            .ok_or_else(|| TransferError::PeerNotFound(peer_id.to_string()))?;
+        let mut conn = self.connect_to_peer(&peer).await?;
+        conn.send_control(&WireMessage::SyncDelete {
+            pair_id: pair_id.to_string(),
+            sender_device_id: self.device_id(),
+            relative_path: rel_path.to_string(),
+        })
+        .await?;
+        match conn.recv_frame().await? {
+            Frame::Control(WireMessage::SyncDeleteAck { ok: true, .. }) => Ok(()),
+            Frame::Control(WireMessage::SyncDeleteAck { ok: false, .. }) => Err(
+                TransferError::Protocol("remote peer rejected sync delete".to_string()),
+            ),
+            _ => Err(TransferError::Protocol(
+                "expected SyncDeleteAck from peer".to_string(),
+            )),
+        }
     }
 
     /// Benchmarks E2EE LAN RTT, jitter and throughput using RAM-only parallel encrypted streams.
@@ -1511,6 +1616,7 @@ impl TransferEngine {
         let secs = duration_ms as f64 / 1000.0;
         let throughput_mb_s = (bytes_sent as f64 / (1024.0 * 1024.0)) / secs;
         let throughput_mbps = (bytes_sent as f64 * 8.0) / secs / 1_000_000.0;
+        self.adapt_parallel_streams_from_benchmark(throughput_mb_s);
 
         let mut diagnosis = if throughput_mb_s >= 200.0 {
             "Mạng LAN 2.5G/10G rất mạnh — đạt hiệu năng E2EE tối đa.".to_string()
@@ -1557,6 +1663,7 @@ impl TransferEngine {
         transfer_control: Arc<ActiveTransferControl>,
         update_meta: Option<UpdateOfferMeta>,
         sync_pair_id: Option<String>,
+        sync_base_hash: Option<String>,
     ) -> Result<(), TransferError> {
         let mut control = self.connect_to_peer(peer).await?;
 
@@ -1601,15 +1708,17 @@ impl TransferEngine {
                 update_version,
                 update_sha256,
                 sync_pair_id,
+                sync_base_hash,
             })
             .await?;
 
-        let (session_token, completed_chunks) = match control.recv_frame().await? {
+        let (session_token, completed_chunks, skipped_file_indices) = match control.recv_frame().await? {
             Frame::Control(WireMessage::TransferAccept {
                 session_token,
                 completed_chunks,
+                skipped_file_indices,
                 ..
-            }) => (session_token, completed_chunks),
+            }) => (session_token, completed_chunks, skipped_file_indices),
             Frame::Control(WireMessage::TransferReject { reason, .. }) => {
                 return Err(TransferError::Rejected(reason));
             }
@@ -1620,10 +1729,27 @@ impl TransferEngine {
             }
         };
 
-        // Build queue of remaining (file_index, chunk_index) pairs (supports resume!).
+        let skipped_set: HashSet<usize> = skipped_file_indices.into_iter().map(|i| i as usize).collect();
+        let selected_file_count = files
+            .iter()
+            .enumerate()
+            .filter(|(fi, _)| !skipped_set.contains(fi))
+            .count()
+            .max(1);
+        let selected_total_bytes: u64 = files
+            .iter()
+            .enumerate()
+            .filter(|(fi, _)| !skipped_set.contains(fi))
+            .map(|(_, f)| f.size)
+            .sum();
+
+        // Build queue of remaining (file_index, chunk_index) pairs (supports resume & selective skip).
         let mut queue = VecDeque::new();
         let mut already_bytes: u64 = 0;
         for (fi, offer) in files.iter().enumerate() {
+            if skipped_set.contains(&fi) {
+                continue;
+            }
             let done_set: HashSet<u32> = completed_chunks
                 .get(fi)
                 .map(|v| v.iter().copied().collect())
@@ -1637,7 +1763,10 @@ impl TransferEngine {
             }
         }
 
-        let tracker = Arc::new(Mutex::new(SpeedTracker::new(total_bytes, already_bytes)));
+        let tracker = Arc::new(Mutex::new(SpeedTracker::new(
+            selected_total_bytes,
+            already_bytes,
+        )));
         let pacer = Arc::new(BandwidthPacer::new());
         let file_paths: Arc<Vec<(PathBuf, u64)>> = Arc::new(
             expanded
@@ -1663,7 +1792,7 @@ impl TransferEngine {
                 let pacer_c = pacer.clone();
                 let trk = tracker.clone();
                 let dname = display_name.clone();
-                let fcount = files.len();
+                let fcount = selected_file_count;
 
                 handles.push(tokio::spawn(async move {
                     let mut worker_conn = eng.connect_to_peer(&peer_c).await?;
@@ -1728,7 +1857,7 @@ impl TransferEngine {
                                 file_name: dname.clone(),
                                 file_count: fcount,
                                 bytes_transferred: t.transferred,
-                                total_bytes,
+                                total_bytes: selected_total_bytes,
                                 percent: t.percent(),
                                 speed_mbps: t.speed_mbps(),
                                 eta_secs: t.eta_secs(),
@@ -1803,9 +1932,9 @@ impl TransferEngine {
                         peer_id: peer.device_id.clone(),
                         peer_name: peer.device_name.clone(),
                         file_name: display_name.clone(),
-                        file_count: files.len(),
+                        file_count: selected_file_count,
                         bytes_transferred: t.transferred,
-                        total_bytes,
+                        total_bytes: selected_total_bytes,
                         percent: t.percent(),
                         speed_mbps: t.speed_mbps(),
                         eta_secs: t.eta_secs(),
@@ -1839,9 +1968,9 @@ impl TransferEngine {
                         peer_id: peer.device_id.clone(),
                         peer_name: peer.device_name.clone(),
                         file_name: display_name.clone(),
-                        file_count: files.len(),
-                        bytes_transferred: total_bytes,
-                        total_bytes,
+                        file_count: selected_file_count,
+                        bytes_transferred: selected_total_bytes,
+                        total_bytes: selected_total_bytes,
                         percent: 100.0,
                         speed_mbps: avg,
                         eta_secs: 0,
@@ -1857,8 +1986,8 @@ impl TransferEngine {
                         direction: TransferDirection::Send,
                         peer_name: peer.device_name.clone(),
                         file_name: display_name,
-                        file_count: files.len(),
-                        total_bytes,
+                        file_count: selected_file_count,
+                        total_bytes: selected_total_bytes,
                         avg_speed_mbps: avg,
                         verified_blake3: true,
                         status: TransferStatus::Completed,
@@ -1927,6 +2056,7 @@ impl TransferEngine {
                 update_version: None,
                 update_sha256: None,
                 sync_pair_id: None,
+                sync_base_hash: None,
             })
             .await?;
 
@@ -2341,6 +2471,39 @@ impl TransferEngine {
                 .await?;
             }
 
+            WireMessage::SyncDelete {
+                pair_id,
+                sender_device_id,
+                relative_path,
+            } => {
+                let verified_id = core_crypto::device_id_from_pubkey(&conn.peer_pubkey);
+                let verified_hex = hex::encode(conn.peer_pubkey);
+                let is_trusted = self.inner.auto_trust_psk_peers.load(Ordering::Relaxed)
+                    || self
+                        .inner
+                        .trusted
+                        .is_trusted(&sender_device_id, &verified_hex);
+                if verified_id != sender_device_id
+                    || !is_trusted
+                    || sanitize_relative_path(&relative_path).is_err()
+                {
+                    conn.send_control(&WireMessage::SyncDeleteAck {
+                        pair_id,
+                        ok: false,
+                    })
+                    .await?;
+                    return Ok(());
+                }
+                if let Some(handler) = self.inner.sync_handler.read().unwrap().clone() {
+                    handler.on_sync_delete_received(&pair_id, &sender_device_id, &relative_path);
+                }
+                conn.send_control(&WireMessage::SyncDeleteAck {
+                    pair_id,
+                    ok: true,
+                })
+                .await?;
+            }
+
             WireMessage::TransferOffer {
                 transfer_id,
                 sender_device_id,
@@ -2354,6 +2517,7 @@ impl TransferEngine {
                 update_version,
                 update_sha256,
                 sync_pair_id,
+                sync_base_hash,
             } => {
                 self.handle_transfer_offer(
                     &mut conn,
@@ -2369,6 +2533,7 @@ impl TransferEngine {
                     update_version,
                     update_sha256,
                     sync_pair_id,
+                    sync_base_hash,
                 )
                 .await?;
             }
@@ -2399,6 +2564,7 @@ impl TransferEngine {
         update_version: Option<String>,
         update_sha256: Option<String>,
         sync_pair_id: Option<String>,
+        sync_base_hash: Option<String>,
     ) -> Result<(), TransferError> {
         if files.is_empty() || chunk_size == 0 || chunk_size as usize > CHUNK_SIZE * 2 {
             conn.send_control(&WireMessage::TransferReject {
@@ -2483,8 +2649,12 @@ impl TransferEngine {
             };
             for rel in &sanitized_paths {
                 let rel_str = rel.to_string_lossy().replace('\\', "/");
-                let Some(dest) = handler.resolve_dest_path(pair_id, &sender_device_id, &rel_str)
-                else {
+                let Some(dest) = handler.resolve_dest_path(
+                    pair_id,
+                    &sender_device_id,
+                    &rel_str,
+                    sync_base_hash.as_deref(),
+                ) else {
                     conn.send_control(&WireMessage::TransferReject {
                         transfer_id,
                         reason: "Sync pair not active or unauthorized".to_string(),
@@ -2504,6 +2674,7 @@ impl TransferEngine {
         let auto_accept =
             is_trusted && (is_app_update || sync_pair_id.is_some() || effective_auto_accept);
 
+        let mut skipped_indices: Vec<u32> = Vec::new();
         if !auto_accept {
             let (tx, rx) = oneshot::channel();
             self.inner
@@ -2525,15 +2696,18 @@ impl TransferEngine {
                     clipboard_mime: clipboard_mime.clone(),
                 }));
 
-            let accepted = tokio::time::timeout(Duration::from_secs(120), rx)
+            let decision = tokio::time::timeout(Duration::from_secs(120), rx)
                 .await
                 .ok()
                 .and_then(|r| r.ok())
-                .unwrap_or(false);
+                .unwrap_or(OfferDecision {
+                    accept: false,
+                    skipped_file_indices: Vec::new(),
+                });
 
             self.inner.pending_offers.lock().await.remove(&transfer_id);
 
-            if !accepted {
+            if !decision.accept {
                 conn.send_control(&WireMessage::TransferReject {
                     transfer_id,
                     reason: "Receiver declined the transfer".to_string(),
@@ -2541,7 +2715,26 @@ impl TransferEngine {
                 .await?;
                 return Ok(());
             }
+
+            if !is_clipboard && !is_app_update {
+                let mut dedup: HashSet<u32> = decision
+                    .skipped_file_indices
+                    .into_iter()
+                    .filter(|&i| (i as usize) < files.len())
+                    .collect();
+                if dedup.len() >= files.len() {
+                    conn.send_control(&WireMessage::TransferReject {
+                        transfer_id,
+                        reason: "Receiver deselected all files".to_string(),
+                    })
+                    .await?;
+                    return Ok(());
+                }
+                skipped_indices = dedup.drain().collect();
+                skipped_indices.sort_unstable();
+            }
         }
+        let skipped_set: HashSet<usize> = skipped_indices.iter().map(|&i| i as usize).collect();
 
         // Prepare receive targets (pre-allocate .part or load .meta for resume)
         let base_download_dir = if !is_app_update && !is_clipboard && sync_pair_id.is_none() {
@@ -2577,6 +2770,23 @@ impl TransferEngine {
             remaining_chunks = files[0].total_chunks as usize;
         } else {
             for (idx, (f, rel)) in files.iter().zip(sanitized_paths.into_iter()).enumerate() {
+                if skipped_set.contains(&idx) {
+                    completed_reply.push(Vec::new());
+                    targets.push(FileReceiveTarget {
+                        file_name: f.relative_path.clone(),
+                        rel_path: rel,
+                        sync_dest: None,
+                        part_path: PathBuf::new(),
+                        meta_path: PathBuf::new(),
+                        legacy_meta_path: PathBuf::new(),
+                        size: f.size,
+                        total_chunks: f.total_chunks,
+                        skipped: true,
+                        received_chunks: HashSet::new(),
+                        chunk_blake3: HashMap::new(),
+                    });
+                    continue;
+                }
                 let sync_dest = sync_dests.get(idx).cloned();
                 let base_target = sync_dest
                     .clone()
@@ -2646,11 +2856,25 @@ impl TransferEngine {
                     legacy_meta_path,
                     size: f.size,
                     total_chunks: f.total_chunks,
+                    skipped: false,
                     received_chunks,
                     chunk_blake3,
                 });
             }
         }
+
+        let accepted_files: Vec<&FileOffer> = files
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| !skipped_set.contains(idx))
+            .map(|(_, f)| f)
+            .collect();
+        let accepted_file_count = accepted_files.len().max(1);
+        let accepted_total_bytes: u64 = if is_clipboard {
+            total_bytes
+        } else {
+            accepted_files.iter().map(|f| f.size).sum()
+        };
 
         let display_name = if is_app_update {
             format!(
@@ -2667,10 +2891,14 @@ impl TransferEngine {
             } else {
                 "Clipboard Text".to_string()
             }
-        } else if files.len() == 1 {
-            files[0].relative_path.clone()
+        } else if accepted_files.len() == 1 {
+            accepted_files[0].relative_path.clone()
         } else {
-            format!("{} (+{} mục)", files[0].relative_path, files.len() - 1)
+            format!(
+                "{} (+{} mục)",
+                accepted_files[0].relative_path,
+                accepted_files.len() - 1
+            )
         };
 
         let session_token = Uuid::new_v4().simple().to_string();
@@ -2686,9 +2914,10 @@ impl TransferEngine {
             is_app_update,
             update_sha256: update_sha256.clone(),
             sync_pair_id: sync_pair_id.clone(),
+            sync_base_hash,
             display_name: display_name.clone(),
-            file_count: files.len(),
-            total_bytes,
+            file_count: accepted_file_count,
+            total_bytes: accepted_total_bytes,
             download_dir: download_dir.clone(),
             control: transfer_control.clone(),
             done_notify: Notify::new(),
@@ -2700,7 +2929,7 @@ impl TransferEngine {
                     None
                 },
                 remaining_chunks,
-                speed: SpeedTracker::new(total_bytes, already_bytes),
+                speed: SpeedTracker::new(accepted_total_bytes, already_bytes),
                 finalized: false,
                 failed: None,
             }),
@@ -2721,6 +2950,7 @@ impl TransferEngine {
             transfer_id: transfer_id.clone(),
             session_token,
             completed_chunks: completed_reply,
+            skipped_file_indices: skipped_indices,
         })
         .await?;
 
@@ -2828,9 +3058,9 @@ impl TransferEngine {
                         peer_id: sender_device_id,
                         peer_name: sender_name.clone(),
                         file_name: display_name.clone(),
-                        file_count: files.len(),
-                        bytes_transferred: total_bytes,
-                        total_bytes,
+                        file_count: accepted_file_count,
+                        bytes_transferred: accepted_total_bytes,
+                        total_bytes: accepted_total_bytes,
                         percent: 100.0,
                         speed_mbps: avg_speed,
                         eta_secs: 0,
@@ -2847,8 +3077,8 @@ impl TransferEngine {
                         direction: TransferDirection::Receive,
                         peer_name: sender_name,
                         file_name: display_name,
-                        file_count: files.len(),
-                        total_bytes,
+                        file_count: accepted_file_count,
+                        total_bytes: accepted_total_bytes,
                         avg_speed_mbps: avg_speed,
                         verified_blake3: true,
                         status: TransferStatus::Completed,
@@ -2999,6 +3229,9 @@ impl TransferEngine {
                 .files
                 .get(fi)
                 .ok_or_else(|| TransferError::Protocol("invalid file_index".to_string()))?;
+            if target.skipped {
+                return Err(TransferError::Protocol("received chunk for skipped file".to_string()));
+            }
             if ci >= target.total_chunks {
                 return Err(TransferError::Protocol("invalid chunk_index".to_string()));
             }
@@ -3138,6 +3371,9 @@ impl TransferEngine {
             let handler = self.inner.sync_handler.read().unwrap().clone();
             let mut saved_paths = Vec::with_capacity(inner.files.len());
             for target in &inner.files {
+                if target.skipped {
+                    continue;
+                }
                 let _ = fs::remove_file(&target.meta_path);
                 let _ = fs::remove_file(&target.legacy_meta_path);
                 let dest_path = target
@@ -3148,25 +3384,46 @@ impl TransferEngine {
                     fs::create_dir_all(parent)?;
                 }
                 let part_c = target.part_path.clone();
-                let hash = tokio::task::spawn_blocking(move || -> std::io::Result<[u8; 32]> {
-                    let mut file = File::open(&part_c)?;
-                    let mut hasher = blake3::Hasher::new();
-                    let mut buf = [0u8; 64 * 1024];
-                    loop {
-                        let n = file.read(&mut buf)?;
-                        if n == 0 {
-                            break;
+                let incoming_hash = tokio::task::spawn_blocking(move || compute_file_blake3(&part_c))
+                    .await
+                    .map_err(|e| TransferError::Protocol(e.to_string()))??;
+
+                // Conflict detection: if existing file differs from incoming AND differs from sender's base hash
+                if dest_path.is_file() {
+                    let dest_c = dest_path.clone();
+                    if let Ok(existing_hash) =
+                        tokio::task::spawn_blocking(move || compute_file_blake3(&dest_c))
+                            .await
+                            .map_err(|e| TransferError::Protocol(e.to_string()))?
+                    {
+                        if existing_hash != incoming_hash {
+                            let existing_hex = hex::encode(existing_hash);
+                            let base_matches = session
+                                .sync_base_hash
+                                .as_deref()
+                                .map(|b| b.eq_ignore_ascii_case(&existing_hex))
+                                .unwrap_or(false);
+                            if !base_matches {
+                                let backup_path = build_conflict_backup_path(
+                                    &dest_path,
+                                    &session.peer_name,
+                                    now_unix(),
+                                );
+                                if fs::rename(&dest_path, &backup_path).is_ok() {
+                                    if let Some(ref h) = handler {
+                                        let rel_str =
+                                            target.rel_path.to_string_lossy().replace('\\', "/");
+                                        h.on_sync_conflict(pair_id, &rel_str, &backup_path);
+                                    }
+                                }
+                            }
                         }
-                        hasher.update(&buf[..n]);
                     }
-                    Ok(*hasher.finalize().as_bytes())
-                })
-                .await
-                .map_err(|e| TransferError::Protocol(e.to_string()))??;
+                }
 
                 if let Some(ref h) = handler {
                     let rel_str = target.rel_path.to_string_lossy().replace('\\', "/");
-                    h.on_sync_file_received(pair_id, &rel_str, &dest_path, hash);
+                    h.on_sync_file_received(pair_id, &rel_str, &dest_path, incoming_hash);
                 }
                 fs::rename(&target.part_path, &dest_path)?;
                 saved_paths.push(dest_path.to_string_lossy().to_string());
@@ -3176,6 +3433,9 @@ impl TransferEngine {
 
         let mut saved_paths = Vec::with_capacity(inner.files.len());
         for target in &inner.files {
+            if target.skipped {
+                continue;
+            }
             let _ = fs::remove_file(&target.meta_path);
             let _ = fs::remove_file(&target.legacy_meta_path);
             let final_path = unique_dest_path(&session.download_dir, &target.rel_path);
@@ -3187,6 +3447,48 @@ impl TransferEngine {
         }
 
         Ok((saved_paths, avg_speed, None))
+    }
+}
+
+/// Computes BLAKE3 hash of a file on disk.
+pub fn compute_file_blake3(path: &Path) -> std::io::Result<[u8; 32]> {
+    let mut file = File::open(path)?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(*hasher.finalize().as_bytes())
+}
+
+/// Builds a conflict backup path `.conflict-<peer_name>-<unix_ts>` preserving file extension.
+pub fn build_conflict_backup_path(dest_path: &Path, peer_name: &str, unix_ts: u64) -> PathBuf {
+    let safe_peer: String = peer_name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect::<String>()
+        .trim_matches('_')
+        .to_string();
+    let peer_tag = if safe_peer.is_empty() {
+        "peer".to_string()
+    } else {
+        safe_peer.chars().take(24).collect()
+    };
+    let stem = dest_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let conflict_name = match dest_path.extension().and_then(|e| e.to_str()) {
+        Some(ext) if !ext.is_empty() => format!("{}.conflict-{}-{}.{}", stem, peer_tag, unix_ts, ext),
+        _ => format!("{}.conflict-{}-{}", stem, peer_tag, unix_ts),
+    };
+    match dest_path.parent() {
+        Some(parent) => parent.join(conflict_name),
+        None => PathBuf::from(conflict_name),
     }
 }
 
@@ -4234,7 +4536,13 @@ mod tests {
             echo_recorded: Arc<Mutex<Vec<(String, String)>>>,
         }
         impl SyncTargetHandler for TestSyncHandler {
-            fn resolve_dest_path(&self, pair_id: &str, _peer_id: &str, rel_path: &str) -> Option<PathBuf> {
+            fn resolve_dest_path(
+                &self,
+                pair_id: &str,
+                _peer_id: &str,
+                rel_path: &str,
+                _base_hash_hex: Option<&str>,
+            ) -> Option<PathBuf> {
                 if pair_id == self.pair_id {
                     Some(self.dest_root.join(rel_path))
                 } else {
@@ -4283,7 +4591,7 @@ mod tests {
         let src_file = sync_a.join("sub").join("note.txt");
         fs::write(&src_file, b"updated v2 content").unwrap();
         eng_a
-            .send_sync_file(&eng_b.device_id(), "pair-1", &sync_a, &src_file)
+            .send_sync_file(&eng_b.device_id(), "pair-1", &sync_a, &src_file, None)
             .await
             .expect("sync file transfer should succeed");
 
@@ -4292,5 +4600,185 @@ mod tests {
 
         eng_a.shutdown();
         eng_b.shutdown();
+    }
+
+    #[tokio::test]
+    async fn live_folder_sync_conflict_backup_and_delete_propagation() {
+        struct ConflictSyncHandler {
+            pair_id: String,
+            dest_root: PathBuf,
+            conflicts: Arc<Mutex<Vec<(String, PathBuf)>>>,
+            deletes: Arc<Mutex<Vec<String>>>,
+        }
+        impl SyncTargetHandler for ConflictSyncHandler {
+            fn resolve_dest_path(
+                &self,
+                pair_id: &str,
+                _peer_id: &str,
+                rel_path: &str,
+                _base_hash_hex: Option<&str>,
+            ) -> Option<PathBuf> {
+                (pair_id == self.pair_id).then(|| self.dest_root.join(rel_path))
+            }
+            fn on_sync_file_received(
+                &self,
+                _pair_id: &str,
+                _rel_path: &str,
+                _dest_path: &Path,
+                _blake3_hash: [u8; 32],
+            ) {
+            }
+            fn on_sync_conflict(&self, _pair_id: &str, rel_path: &str, backup_path: &Path) {
+                if let Ok(mut g) = self.conflicts.try_lock() {
+                    g.push((rel_path.to_string(), backup_path.to_path_buf()));
+                }
+            }
+            fn on_sync_delete_received(&self, pair_id: &str, _peer_id: &str, rel_path: &str) {
+                if pair_id == self.pair_id {
+                    let _ = fs::remove_file(self.dest_root.join(rel_path));
+                    if let Ok(mut g) = self.deletes.try_lock() {
+                        g.push(rel_path.to_string());
+                    }
+                }
+            }
+        }
+
+        let dir_a = tempdir().unwrap();
+        let dir_b = tempdir().unwrap();
+        let sync_a = dir_a.path().join("sync");
+        let sync_b = dir_b.path().join("sync");
+        fs::create_dir_all(&sync_a).unwrap();
+        fs::create_dir_all(&sync_b).unwrap();
+
+        let base_hex = hex::encode(core_crypto::blake3_hash(b"v1-common"));
+        let dest_doc = sync_b.join("doc.txt");
+        fs::write(&dest_doc, b"v2-from-B-offline").unwrap();
+
+        let mut cfg_a = EngineConfig::new("PeerA".into(), dir_a.path().join("data"), dir_a.path().join("dl"));
+        cfg_a.tcp_port = 0;
+        cfg_a.enable_discovery = false;
+        let mut cfg_b = EngineConfig::new("PeerB".into(), dir_b.path().join("data"), dir_b.path().join("dl"));
+        cfg_b.tcp_port = 0;
+        cfg_b.enable_discovery = false;
+
+        let eng_a = TransferEngine::start(cfg_a).await.unwrap();
+        let eng_b = TransferEngine::start(cfg_b).await.unwrap();
+        eng_a.connect_direct_ip(&format!("127.0.0.1:{}", eng_b.tcp_port())).await.unwrap();
+
+        let conflicts = Arc::new(Mutex::new(Vec::new()));
+        let deletes = Arc::new(Mutex::new(Vec::new()));
+        eng_b.set_sync_handler(Arc::new(ConflictSyncHandler {
+            pair_id: "pair-c".to_string(),
+            dest_root: sync_b.clone(),
+            conflicts: conflicts.clone(),
+            deletes: deletes.clone(),
+        }));
+
+        // Both sides modified from v1-common -> conflict backup created for PeerB's edit
+        let src_doc = sync_a.join("doc.txt");
+        fs::write(&src_doc, b"v2-from-A").unwrap();
+        eng_a
+            .send_sync_file(&eng_b.device_id(), "pair-c", &sync_a, &src_doc, Some(base_hex))
+            .await
+            .unwrap();
+
+        assert_eq!(fs::read(&dest_doc).unwrap(), b"v2-from-A");
+        let conflict_list = conflicts.lock().await;
+        assert_eq!(conflict_list.len(), 1);
+        assert!(conflict_list[0].1.to_string_lossy().contains(".conflict-PeerA-"));
+        assert_eq!(fs::read(&conflict_list[0].1).unwrap(), b"v2-from-B-offline");
+        drop(conflict_list);
+
+        // Clean fast-forward when base_hash matches disk -> NO new conflict
+        let base_v2_hex = hex::encode(core_crypto::blake3_hash(b"v2-from-A"));
+        fs::write(&src_doc, b"v3-from-A").unwrap();
+        eng_a
+            .send_sync_file(&eng_b.device_id(), "pair-c", &sync_a, &src_doc, Some(base_v2_hex))
+            .await
+            .unwrap();
+        assert_eq!(fs::read(&dest_doc).unwrap(), b"v3-from-A");
+        assert_eq!(conflicts.lock().await.len(), 1);
+
+        // Sync delete removes target file on PeerB
+        eng_a
+            .send_sync_delete(&eng_b.device_id(), "pair-c", "doc.txt")
+            .await
+            .unwrap();
+        assert!(!dest_doc.exists());
+        assert_eq!(deletes.lock().await.as_slice(), &["doc.txt"]);
+
+        eng_a.shutdown();
+        eng_b.shutdown();
+    }
+
+    #[tokio::test]
+    async fn selective_file_accept_skips_deselected_files() {
+        let dir_a = tempdir().unwrap();
+        let dir_b = tempdir().unwrap();
+
+        let mut cfg_a = EngineConfig::new("SelA".into(), dir_a.path().join("data"), dir_a.path().join("dl"));
+        cfg_a.tcp_port = 0;
+        cfg_a.enable_discovery = false;
+        let mut cfg_b = EngineConfig::new("SelB".into(), dir_b.path().join("data"), dir_b.path().join("dl"));
+        cfg_b.tcp_port = 0;
+        cfg_b.enable_discovery = false;
+        cfg_b.auto_accept = false;
+
+        let eng_a = TransferEngine::start(cfg_a).await.unwrap();
+        let eng_b = TransferEngine::start(cfg_b).await.unwrap();
+        eng_a.connect_direct_ip(&format!("127.0.0.1:{}", eng_b.tcp_port())).await.unwrap();
+
+        let f0 = dir_a.path().join("a_keep.txt");
+        let f1 = dir_a.path().join("b_skip.txt");
+        let f2 = dir_a.path().join("c_keep.txt");
+        fs::write(&f0, b"keep-0").unwrap();
+        fs::write(&f1, b"skip-1").unwrap();
+        fs::write(&f2, b"keep-2").unwrap();
+
+        let mut rx = eng_b.subscribe();
+        let eng_b_c = eng_b.clone();
+        tokio::spawn(async move {
+            while let Ok(ev) = rx.recv().await {
+                if let TransferEvent::IncomingOffer(offer) = ev {
+                    assert_eq!(offer.files.len(), 3);
+                    eng_b_c.respond_to_offer(&offer.transfer_id, true, vec![1]).await;
+                    break;
+                }
+            }
+        });
+
+        eng_a
+            .send_paths(&eng_b.device_id(), vec![f0, f1, f2])
+            .await
+            .expect("selective transfer should succeed");
+
+        assert_eq!(fs::read(eng_b.download_dir().join("a_keep.txt")).unwrap(), b"keep-0");
+        assert!(!eng_b.download_dir().join("b_skip.txt").exists());
+        assert_eq!(fs::read(eng_b.download_dir().join("c_keep.txt")).unwrap(), b"keep-2");
+
+        eng_a.shutdown();
+        eng_b.shutdown();
+    }
+
+    #[tokio::test]
+    async fn adaptive_parallel_streams_scales_with_link_and_benchmark() {
+        let dir = tempdir().unwrap();
+        let mut cfg = EngineConfig::new("Adapt".into(), dir.path().join("data"), dir.path().join("dl"));
+        cfg.tcp_port = 0;
+        cfg.enable_discovery = false;
+        let eng = TransferEngine::start(cfg).await.unwrap();
+
+        assert_eq!(eng.preferred_parallel_streams(), 4);
+        assert_eq!(eng.adapt_parallel_streams_from_link(72, true), 2);
+        assert_eq!(eng.adapt_parallel_streams_from_link(433, true), 4);
+        assert_eq!(eng.adapt_parallel_streams_from_link(1000, false), 6);
+        assert_eq!(eng.adapt_parallel_streams_from_link(2500, false), 8);
+
+        assert_eq!(eng.adapt_parallel_streams_from_benchmark(12.0), 2);
+        assert_eq!(eng.adapt_parallel_streams_from_benchmark(55.0), 4);
+        assert_eq!(eng.adapt_parallel_streams_from_benchmark(110.0), 6);
+        assert_eq!(eng.adapt_parallel_streams_from_benchmark(240.0), 8);
+
+        eng.shutdown();
     }
 }

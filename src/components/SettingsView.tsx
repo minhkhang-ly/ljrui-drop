@@ -31,6 +31,7 @@ import {
   type GithubUpdateProgress,
   type LanBenchmarkReport,
   type PeerInfo,
+  type SyncActivityLog,
   type SyncPairConfig,
   type TrustedPeer,
 } from "../types";
@@ -44,6 +45,7 @@ interface Props {
   peers: PeerInfo[];
   selectedPeers: PeerInfo[];
   trustedPeers: TrustedPeer[];
+  syncActivityLogs: SyncActivityLog[];
   pushingUpdate: boolean;
   githubUpdate: GithubUpdateInfo | null;
   checkingGithubUpdate: boolean;
@@ -64,6 +66,7 @@ interface Props {
     pinned: boolean,
   ) => Promise<void>;
   onTriggerFolderSync: (pairId?: string) => Promise<void>;
+  onRefreshSyncLogs: () => Promise<void>;
   onRunLanBenchmark: (peerId: string, sizeMb: number) => Promise<LanBenchmarkReport>;
   onOpenDownloadFolder: (path?: string) => void;
   onOpenExternalUrl: (url: string) => void;
@@ -86,7 +89,8 @@ type BoolSettingKey =
   | "desktop_notifications"
   | "organize_by_date"
   | "hot_drop_enabled"
-  | "strict_tofu";
+  | "strict_tofu"
+  | "focus_mode";
 
 const DEFAULT_SYNC_IGNORES = [
   ".git",
@@ -108,6 +112,7 @@ export function SettingsView({
   peers,
   selectedPeers,
   trustedPeers,
+  syncActivityLogs,
   pushingUpdate,
   githubUpdate,
   checkingGithubUpdate,
@@ -122,6 +127,7 @@ export function SettingsView({
   onRemoveTrustedPeer,
   onUpdateTrustedPeerRules,
   onTriggerFolderSync,
+  onRefreshSyncLogs,
   onRunLanBenchmark,
   onOpenDownloadFolder,
   onOpenExternalUrl,
@@ -135,6 +141,7 @@ export function SettingsView({
   const [newSyncDir, setNewSyncDir] = useState("");
   const [newSyncPeerId, setNewSyncPeerId] = useState("");
   const [newSyncIgnores, setNewSyncIgnores] = useState(DEFAULT_SYNC_IGNORES.join(", "));
+  const [newSyncDeletes, setNewSyncDeletes] = useState(false);
   const [syncingPairId, setSyncingPairId] = useState<string | null>(null);
 
   // LAN Benchmark state
@@ -220,6 +227,7 @@ export function SettingsView({
         .split(",")
         .map((s) => s.trim())
         .filter(Boolean),
+      sync_deletes: newSyncDeletes,
     };
     setSaving(true);
     try {
@@ -228,6 +236,20 @@ export function SettingsView({
         sync_pairs: [...(settings.sync_pairs ?? []), pair],
       });
       setNewSyncDir("");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function toggleSyncPairDeletes(pairId: string) {
+    setSaving(true);
+    try {
+      await onUpdateSettings({
+        ...settings,
+        sync_pairs: (settings.sync_pairs ?? []).map((p) =>
+          p.id === pairId ? { ...p, sync_deletes: !p.sync_deletes } : p,
+        ),
+      });
     } finally {
       setSaving(false);
     }
@@ -406,6 +428,13 @@ export function SettingsView({
           onChange={() => toggle("live_clipboard_sync")}
         />
         <ToggleRow
+          title="Chế độ Tập trung (Quiet / Focus Mode)"
+          description="Tắt âm thanh và không bật popup nổi khi đang thuyết trình (thiết bị đã ghim & bật tự động nhận vẫn nhận âm thầm)."
+          checked={settings.focus_mode}
+          disabled={saving}
+          onChange={() => toggle("focus_mode")}
+        />
+        <ToggleRow
           title="Thông báo Windows Native Toast"
           description="Hiện thông báo hệ thống khi app ẩn dưới Tray và vừa nhận xong tệp, ghi chú hoặc Clipboard."
           checked={settings.desktop_notifications}
@@ -545,6 +574,16 @@ export function SettingsView({
           </button>
         </div>
 
+        <label className="mt-2.5 inline-flex cursor-pointer items-center gap-2 text-xs text-slate-300">
+          <input
+            type="checkbox"
+            checked={newSyncDeletes}
+            onChange={(e) => setNewSyncDeletes(e.target.checked)}
+            className="h-3.5 w-3.5 accent-[#00D4FF]"
+          />
+          Đồng bộ cả thao tác xóa tệp (tự động lưu bản sao <code className="font-mono text-cyan-300">.conflict</code> nếu cả 2 máy sửa trùng khi ngoại tuyến)
+        </label>
+
         {(settings.sync_pairs ?? []).length > 0 && (
           <div className="mt-3 space-y-2">
             {(settings.sync_pairs ?? []).map((pair) => (
@@ -553,11 +592,21 @@ export function SettingsView({
                 className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-[#060911]/85 px-3.5 py-2.5 text-xs"
               >
                 <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <span className="font-semibold text-white">{pair.peer_name}</span>
                     <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-cyan-300">
                       ID: {pair.id}
                     </span>
+                    <label className="inline-flex cursor-pointer items-center gap-1 rounded bg-slate-900 px-1.5 py-0.5 text-[10px] text-slate-300 hover:text-cyan-200">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(pair.sync_deletes)}
+                        disabled={saving}
+                        onChange={() => void toggleSyncPairDeletes(pair.id)}
+                        className="h-3 w-3 accent-[#00D4FF]"
+                      />
+                      Đồng bộ xóa
+                    </label>
                   </div>
                   <p className="truncate font-mono text-[11px] text-slate-400">{pair.local_dir}</p>
                 </div>
@@ -595,6 +644,66 @@ export function SettingsView({
             ))}
           </div>
         )}
+
+        {/* Live Sync Activity Log */}
+        <div className="mt-4 rounded-xl border border-slate-800/90 bg-[#060911]/75 p-3">
+          <div className="mb-2 flex items-center justify-between gap-2">
+            <p className="text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+              Nhật ký đồng bộ trực tiếp ({syncActivityLogs.length})
+            </p>
+            <button
+              type="button"
+              onClick={() => void onRefreshSyncLogs()}
+              className="inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-0.5 text-[11px] text-cyan-300 hover:bg-cyan-500/15"
+            >
+              <RefreshCw className="h-3 w-3" />
+              Làm mới
+            </button>
+          </div>
+          {syncActivityLogs.length === 0 ? (
+            <p className="text-[11px] text-slate-500">
+              Chưa có hoạt động đồng bộ nào trong phiên làm việc này.
+            </p>
+          ) : (
+            <div className="max-h-44 space-y-1.5 overflow-y-auto pr-1 text-[11px]">
+              {syncActivityLogs.map((log, idx) => {
+                const badgeStyle =
+                  log.action === "conflict"
+                    ? "bg-amber-500/20 text-amber-300"
+                    : log.action === "deleted"
+                      ? "bg-rose-500/20 text-rose-300"
+                      : log.action === "sent"
+                        ? "bg-blue-500/20 text-blue-300"
+                        : "bg-emerald-500/20 text-emerald-300";
+                const badgeText =
+                  log.action === "conflict"
+                    ? "Xung đột"
+                    : log.action === "deleted"
+                      ? "Xóa"
+                      : log.action === "sent"
+                        ? "Gửi"
+                        : "Nhận";
+                return (
+                  <div
+                    key={`${log.timestamp}-${idx}`}
+                    className="flex items-center justify-between gap-2 rounded-lg border border-slate-800/70 bg-[#0B101D]/80 px-2.5 py-1.5"
+                  >
+                    <div className="flex min-w-0 items-center gap-2">
+                      <span className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold ${badgeStyle}`}>
+                        {badgeText}
+                      </span>
+                      <span className="truncate font-mono text-slate-200">{log.rel_path}</span>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2 text-[10px] text-slate-400">
+                      <span className="hidden sm:inline">{log.detail}</span>
+                      <span className="tabular-nums">{formatTimestamp(log.timestamp)}</span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
       </div>
 
       {/* LAN Throughput & Latency Benchmark */}

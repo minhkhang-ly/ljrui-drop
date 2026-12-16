@@ -5,6 +5,7 @@ use crate::state::{
     clipboard_payload_hash, crop_rgba_region, read_clipboard_payload, write_clipboard_payload,
     AppSettings, AppState, ClipboardHistoryItemDto, DeviceInfo, LicenseStatus, PendingSnipImage,
 };
+use crate::sync_worker::SyncActivityLog;
 use crate::web_drop::{
     load_remembered_devices, revoke_remembered_browser, start_web_drop_server,
     WebDropDeviceRequest, WebDropFile, WebDropRememberedDevice, WebDropSessionInfo,
@@ -72,9 +73,20 @@ pub fn get_security_shield_stats(state: State<'_, AppState>) -> SecurityShieldSt
 #[tauri::command]
 pub async fn get_lan_link_info(state: State<'_, AppState>) -> Result<Option<LanLinkInfo>, String> {
     let platform = state.platform.clone();
-    tokio::task::spawn_blocking(move || platform.get_lan_link_info())
+    let info = tokio::task::spawn_blocking(move || platform.get_lan_link_info())
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if let Some(ref link) = info {
+        state
+            .engine
+            .adapt_parallel_streams_from_link(link.link_speed_mbps, link.is_wifi);
+    }
+    Ok(info)
+}
+
+#[tauri::command]
+pub fn get_adaptive_streams(state: State<'_, AppState>) -> u8 {
+    state.engine.preferred_parallel_streams()
 }
 
 #[tauri::command]
@@ -325,9 +337,13 @@ pub fn open_external_url(url: String) -> Result<(), String> {
 pub async fn respond_to_offer(
     transfer_id: String,
     accept: bool,
+    skipped_file_indices: Option<Vec<u32>>,
     state: State<'_, AppState>,
 ) -> Result<bool, String> {
-    Ok(state.engine.respond_to_offer(&transfer_id, accept).await)
+    Ok(state
+        .engine
+        .respond_to_offer(&transfer_id, accept, skipped_file_indices.unwrap_or_default())
+        .await)
 }
 
 #[tauri::command]
@@ -852,6 +868,7 @@ pub async fn check_github_update() -> Result<GithubUpdateInfo, String> {
 #[tauri::command]
 pub async fn download_github_update(
     download_url: String,
+    asset_name: Option<String>,
     expected_sha256: Option<String>,
     version: String,
     app: AppHandle,
@@ -860,6 +877,7 @@ pub async fn download_github_update(
     let app_prog = app.clone();
     let (staged_path, sha256) = download_and_verify_update(
         &download_url,
+        asset_name.as_deref(),
         expected_sha256.as_deref(),
         env!("CARGO_PKG_VERSION"),
         &state.app_data_dir,
@@ -912,20 +930,28 @@ pub async fn apply_staged_update(
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("");
-    if file_name != "ljruidrop.update.exe" {
+    let lower_name = file_name.to_ascii_lowercase();
+    let is_valid_name = lower_name == "ljruidrop.update.exe"
+        || lower_name.ends_with(".dmg")
+        || lower_name.ends_with(".appimage")
+        || lower_name.ends_with(".deb");
+    if !is_valid_name {
         return Err("Đường dẫn tệp cập nhật không hợp lệ".to_string());
     }
 
-    let current_exe =
-        std::env::current_exe().map_err(|e| format!("Không tìm thấy current_exe: {}", e))?;
-
-    if let Some(wd) = state.web_drop.lock().await.take() {
-        wd.shutdown();
-    }
-    state.engine.shutdown();
-
     #[cfg(target_os = "windows")]
     {
+        if lower_name != "ljruidrop.update.exe" {
+            return Err("Bản cập nhật Windows phải là ljruidrop.update.exe".to_string());
+        }
+        let current_exe =
+            std::env::current_exe().map_err(|e| format!("Không tìm thấy current_exe: {}", e))?;
+
+        if let Some(wd) = state.web_drop.lock().await.take() {
+            wd.shutdown();
+        }
+        state.engine.shutdown();
+
         let pid = std::process::id();
         let script_path = std::env::temp_dir().join(format!("ljruidrop-updater-{}.ps1", pid));
         let staged_sq = staged.display().to_string().replace('\'', "''");
@@ -990,10 +1016,37 @@ pub async fn apply_staged_update(
         Ok(())
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     {
-        let _ = (current_exe, app);
-        Err("Tự thay thế binary chỉ hỗ trợ trên Windows".to_string())
+        let _ = (app, state);
+        std::process::Command::new("open")
+            .arg(&staged)
+            .spawn()
+            .map_err(|e| format!("Không thể mở gói cài đặt macOS: {}", e))?;
+        Ok(())
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = (app, state);
+        if lower_name.ends_with(".appimage") {
+            let mut perms = fs::metadata(&staged)
+                .map_err(|e| e.to_string())?
+                .permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&staged, perms).map_err(|e| e.to_string())?;
+        }
+        let open_target = if lower_name.ends_with(".deb") {
+            staged.as_path()
+        } else {
+            staged.parent().unwrap_or_else(|| Path::new("/"))
+        };
+        std::process::Command::new("xdg-open")
+            .arg(open_target)
+            .spawn()
+            .map_err(|e| format!("Không thể mở thư mục/gói cập nhật Linux: {}", e))?;
+        Ok(())
     }
 }
 
@@ -1085,15 +1138,21 @@ pub async fn trigger_folder_sync_now(
 }
 
 #[tauri::command]
+pub fn get_sync_activity_logs(state: State<'_, AppState>) -> Vec<SyncActivityLog> {
+    state.sync_runtime.get_activity_logs()
+}
+
+#[tauri::command]
 pub async fn run_lan_benchmark(
     peer_id: String,
     size_mb: Option<u64>,
     streams: Option<u8>,
     state: State<'_, AppState>,
 ) -> Result<LanBenchmarkReport, String> {
+    let stream_count = streams.unwrap_or_else(|| state.engine.preferred_parallel_streams());
     state
         .engine
-        .run_lan_benchmark(&peer_id, size_mb.unwrap_or(128), streams.unwrap_or(4))
+        .run_lan_benchmark(&peer_id, size_mb.unwrap_or(128), stream_count)
         .await
         .map_err(|e| e.to_string())
 }

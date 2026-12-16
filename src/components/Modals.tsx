@@ -122,38 +122,101 @@ export function IncomingOfferModal({
   onRespond,
 }: {
   offer: IncomingOfferEvent;
-  onRespond: (accept: boolean) => void;
+  onRespond: (accept: boolean, skippedIndices?: number[]) => void;
 }) {
+  const [selectedIndices, setSelectedIndices] = useState<Set<number>>(
+    () => new Set(offer.files.map((_, idx) => idx)),
+  );
+
+  const toggleIndex = (idx: number) => {
+    setSelectedIndices((prev) => {
+      const next = new Set(prev);
+      if (next.has(idx)) next.delete(idx);
+      else next.add(idx);
+      return next;
+    });
+  };
+
+  const selectedCount = offer.is_clipboard ? offer.files.length : selectedIndices.size;
+  const selectedBytes = offer.is_clipboard
+    ? offer.total_bytes
+    : offer.files.reduce((sum, f, idx) => (selectedIndices.has(idx) ? sum + f.size : sum), 0);
+
+  const handleAccept = () => {
+    if (offer.is_clipboard) {
+      onRespond(true, []);
+      return;
+    }
+    const skipped = offer.files
+      .map((_, idx) => idx)
+      .filter((idx) => !selectedIndices.has(idx));
+    onRespond(true, skipped);
+  };
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
-      <div className="glass-panel w-full max-w-md rounded-2xl p-6 shadow-2xl">
-        <h3 className="text-lg font-semibold text-white">
-          {offer.is_clipboard ? "Nhận Clipboard mới" : "Nhận tệp tin mới"}
-        </h3>
-        <p className="mt-1 text-xs text-slate-400">
-          Từ thiết bị <span className="font-medium text-cyan-300">{offer.peer_name}</span> •{" "}
-          {offer.files.length} mục ({formatBytes(offer.total_bytes)})
-        </p>
-
-        <div className="my-4 max-h-40 space-y-1.5 overflow-y-auto rounded-xl border border-slate-800 bg-[#090D16]/80 p-3">
-          {offer.files.slice(0, 12).map((f, idx) => (
-            <div key={idx} className="flex items-center justify-between text-xs">
-              <span className="flex items-center gap-2 truncate text-slate-200">
-                <File className="h-3.5 w-3.5 shrink-0 text-cyan-400" />
-                <span className="truncate">{f.relative_path}</span>
-              </span>
-              <span className="ml-2 shrink-0 text-slate-400">{formatBytes(f.size)}</span>
-            </div>
-          ))}
-          {offer.files.length > 12 && (
-            <p className="text-[11px] text-slate-500">
-              ...và {offer.files.length - 12} tệp khác
+      <div className="glass-panel w-full max-w-lg rounded-2xl p-6 shadow-2xl">
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <h3 className="text-lg font-semibold text-white">
+              {offer.is_clipboard ? "Nhận Clipboard mới" : "Nhận tệp tin mới"}
+            </h3>
+            <p className="mt-1 text-xs text-slate-400">
+              Từ thiết bị <span className="font-medium text-cyan-300">{offer.peer_name}</span> •{" "}
+              {selectedCount}/{offer.files.length} mục ({formatBytes(selectedBytes)})
             </p>
+          </div>
+          {!offer.is_clipboard && offer.files.length > 1 && (
+            <div className="flex shrink-0 items-center gap-1.5 text-[11px]">
+              <button
+                type="button"
+                onClick={() => setSelectedIndices(new Set(offer.files.map((_, idx) => idx)))}
+                className="cursor-pointer rounded-md bg-slate-800 px-2 py-1 text-cyan-300 hover:bg-slate-700"
+              >
+                Chọn tất cả
+              </button>
+              <button
+                type="button"
+                onClick={() => setSelectedIndices(new Set())}
+                className="cursor-pointer rounded-md bg-slate-800 px-2 py-1 text-slate-300 hover:bg-slate-700"
+              >
+                Bỏ chọn
+              </button>
+            </div>
           )}
+        </div>
+
+        <div className="my-4 max-h-60 space-y-1.5 overflow-y-auto rounded-xl border border-slate-800 bg-[#090D16]/80 p-3">
+          {offer.files.map((f, idx) => {
+            const checked = offer.is_clipboard || selectedIndices.has(idx);
+            return (
+              <label
+                key={idx}
+                className={`flex items-center justify-between gap-2 rounded-lg px-2 py-1 text-xs transition ${
+                  offer.is_clipboard ? "" : "cursor-pointer hover:bg-slate-800/70"
+                } ${checked ? "text-slate-200" : "text-slate-500 line-through"}`}
+              >
+                <span className="flex min-w-0 items-center gap-2">
+                  {!offer.is_clipboard && (
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => toggleIndex(idx)}
+                      className="h-3.5 w-3.5 shrink-0 cursor-pointer accent-[#00D4FF]"
+                    />
+                  )}
+                  <File className="h-3.5 w-3.5 shrink-0 text-cyan-400" />
+                  <span className="truncate">{f.relative_path}</span>
+                </span>
+                <span className="ml-2 shrink-0 text-slate-400">{formatBytes(f.size)}</span>
+              </label>
+            );
+          })}
         </div>
 
         <div className="flex gap-2.5">
           <button
+            type="button"
             onClick={() => onRespond(false)}
             className="inline-flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-slate-800 py-2.5 text-sm font-medium text-slate-200 hover:bg-rose-500/20 hover:text-rose-300"
           >
@@ -161,11 +224,13 @@ export function IncomingOfferModal({
             Từ chối
           </button>
           <button
-            onClick={() => onRespond(true)}
-            className="inline-flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-gradient-to-r from-[#00D4FF] to-[#2563EB] py-2.5 text-sm font-semibold text-slate-950"
+            type="button"
+            disabled={!offer.is_clipboard && selectedCount === 0}
+            onClick={handleAccept}
+            className="inline-flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-gradient-to-r from-[#00D4FF] to-[#2563EB] py-2.5 text-sm font-semibold text-slate-950 disabled:cursor-not-allowed disabled:opacity-40"
           >
             <Check className="h-4 w-4" />
-            Chấp nhận
+            Chấp nhận{!offer.is_clipboard && offer.files.length > 1 ? ` (${selectedCount})` : ""}
           </button>
         </div>
       </div>

@@ -94,8 +94,11 @@ pub fn send_desktop_notification(
     let Some(state) = app.try_state::<AppState>() else {
         return;
     };
-    if !state.settings.read().unwrap().desktop_notifications {
-        return;
+    {
+        let s = state.settings.read().unwrap();
+        if s.focus_mode || !s.desktop_notifications {
+            return;
+        }
     }
     if only_when_hidden {
         if let Some(win) = app.get_webview_window("main") {
@@ -367,6 +370,10 @@ pub fn run() {
                 settings.sync_pairs.clone(),
                 engine.clone(),
             ));
+            let sync_emit_handle = app.handle().clone();
+            sync_runtime.set_on_activity(Arc::new(move |logs| {
+                let _ = sync_emit_handle.emit("ljruidrop://sync-activity-updated", logs);
+            }));
             engine.set_sync_handler(sync_runtime.clone());
 
             let app_state = AppState {
@@ -490,11 +497,16 @@ pub fn run() {
                 }
             }
 
-            // Auto-configure Windows Firewall (Public & Private, ports 47821/47822/47823) in background
+            // Auto-configure Windows Firewall + adapt parallel streams to LAN link speed in background
             let fw_handle = app.handle().clone();
+            let eng_adapt = engine.clone();
             std::thread::spawn(move || {
-                let ready = new_platform().ensure_firewall_rules().unwrap_or(false);
+                let plat = new_platform();
+                let ready = plat.ensure_firewall_rules().unwrap_or(false);
                 let _ = fw_handle.emit("ljruidrop://firewall-status", ready);
+                if let Some(link) = plat.get_lan_link_info() {
+                    eng_adapt.adapt_parallel_streams_from_link(link.link_speed_mbps, link.is_wifi);
+                }
             });
 
             // Live 2-way Clipboard Sync + RAM 20-item ring buffer watcher (600ms interval)
@@ -714,7 +726,13 @@ pub fn run() {
                             );
                         }
                         TransferEvent::IncomingOffer(offer) => {
-                            show_main_window(&handle);
+                            let is_focus = handle
+                                .try_state::<AppState>()
+                                .map(|st| st.settings.read().unwrap().focus_mode)
+                                .unwrap_or(false);
+                            if !is_focus {
+                                show_main_window(&handle);
+                            }
                             let _ = handle.emit("ljruidrop://incoming-offer", offer);
                         }
                         TransferEvent::TransferProgress(prog) => {
@@ -939,6 +957,8 @@ pub fn run() {
             commands::submit_region_snip,
             commands::cancel_region_snip,
             commands::trigger_folder_sync_now,
+            commands::get_sync_activity_logs,
+            commands::get_adaptive_streams,
             commands::run_lan_benchmark,
         ])
         .run(tauri::generate_context!())

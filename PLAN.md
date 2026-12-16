@@ -1,200 +1,127 @@
-# PLAN.md — LjruiDrop v1.6.0: Interactive Region Snipper, 2-Way Live Folder Sync, HTTPS + Share Target Web Drop, LAN Throughput Benchmark, Per-Peer Rules, Cross-Platform & Updated App Logo
+# PLAN.md — LjruiDrop v1.7.0: Delete & Conflict-Safe Live Folder Sync, Ctrl+K Command Palette & Drag-to-Peer, Per-Peer E2EE Chat & Selective File Accept, Adaptive Streams & Quiet Mode, Cross-Platform GitHub Auto-Update & Modular UI
 
-## 1. Mục tiêu (v1.6.0)
-Nâng cấp **LjruiDrop** lên phiên bản **v1.6.0** với 7 hạng mục:
-1. **Chụp cắt vùng màn hình tương tác (`Ctrl+Shift+S` Interactive Region Snipper):** Thay vì chụp toàn màn hình, mở overlay đóng băng toàn màn hình cho phép kéo chuột khoanh vùng chính xác (hiển thị kích thước pixel, phím `Esc` hủy, nút chụp toàn màn hình) rồi cắt ảnh PNG và bắn thẳng sang các máy đang chọn.
-2. **Đồng bộ thư mục 2 chiều thời gian thực (`Live Folder Sync / Mirror`):** Cho phép ghép cặp thư mục giữa 2 máy tin cậy qua E2EE LAN, đối chiếu hash BLAKE3, hỗ trợ danh sách loại trừ (`.git`, `node_modules`, `target`...), chống lặp vòng (echo suppression) và đồng bộ hai chiều tự động.
-3. **Web Drop HTTPS cục bộ, Dán Clipboard 1 chạm & Web Share Target:** Bổ sung chế độ HTTPS tự ký theo phiên (`rcgen` + `tokio-rustls`) để mở khóa Clipboard API trên iOS/Android, nút **"Dán & Gửi ngay từ Clipboard điện thoại"**, và hỗ trợ **Web Share Target** (`POST /share-target`) nhận chia sẻ trực tiếp từ menu Share của điện thoại.
-4. **Công cụ đo băng thông & chẩn đoán nghẽn mạng LAN (`LAN Throughput & Latency Benchmark`):** Gửi luồng dữ liệu RAM qua 4 kênh TCP mã hóa AES-256-GCM (không ghi đĩa) để đo độ trễ RTT (`ms`), tốc độ thực tế (`MB/s` & `Mbps`) và phát hiện nghẽn cáp/Wi-Fi.
-5. **Quy tắc tự động riêng cho từng thiết bị (`Per-Peer Rules & Custom Folder`):** Cho phép đặt biệt danh, ghim ưu tiên lên đầu danh sách, cấu hình thư mục lưu tệp riêng và chế độ tự động nhận riêng cho từng thiết bị trong `trusted_peers.json`.
-6. **Hoàn thiện hỗ trợ macOS & Linux (`unix.rs` + GitHub Actions Matrix):** Triển khai đầy đủ autostart, đo tốc độ LAN và chụp màn hình trên macOS/Linux, đồng thời mở rộng `.github/workflows/ci.yml` và `release.yml` để build song song bộ cài Windows (`.exe`), macOS (`.dmg`) và Linux (`.AppImage`/`.deb`).
-7. **Cập nhật Logo & Bộ Icon ứng dụng mới (`picture/logo-ljruidrop.png`):** Tái tạo toàn bộ icon Tauri (`.ico`, `.icns`, `.png`, tray icon và icon PWA mobile) và tối ưu lại `public/logo-ljruidrop.png` từ tệp logo mới cập nhật.
+## 1. Mục tiêu (v1.7.0)
+Nâng cấp **LjruiDrop** lên phiên bản **v1.7.0** với 6 cải tiến chiều sâu cho trải nghiệm làm việc hằng ngày và đa nền tảng:
+1. **Live Folder Sync hoàn chỉnh (Đồng bộ xóa, chống xung đột `.conflict` & Nhật ký Sync trực tiếp):** Hỗ trợ tùy chọn đồng bộ thao tác xóa file giữa hai máy, tự động sao lưu bản sao `.conflict-<tên-máy>-<timestamp>` thay vì ghi đè mù nếu 2 máy cùng sửa khi ngoại tuyến, và hiển thị nhật ký hoạt động sync thời gian thực trong Cài đặt.
+2. **Command Palette (`Ctrl+K`) & Kéo-thả trực tiếp lên thẻ thiết bị Sidebar:** Tìm kiếm và kích hoạt nhanh mọi thao tác bằng bàn phím (`Ctrl+K`), đồng thời hỗ trợ kéo thả file/thư mục trực tiếp lên từng thẻ máy ở Sidebar để bắn ngay cho máy đó.
+3. **Luồng Chat E2EE theo từng thiết bị & Chọn lọc file trước khi nhận (`Selective File Accept`):** Nâng cấp Ghi chú nhanh thành hộp thoại hội thoại E2EE lưu trên RAM theo từng máy (hỗ trợ khối code, link, sao chép 1 chạm), đồng thời cho phép người nhận mở rộng danh sách file trong gói gửi đến và bỏ tick các file không muốn tải.
+4. **Adaptive Multi-Stream & Chế độ Tập trung (`Quiet / Focus Mode`):** Tự động điều chỉnh số luồng TCP song song (`2` đến `8` luồng) dựa trên tốc độ liên kết mạng LAN (`LanLinkInfo`), kết hợp chế độ Tập trung tắt tạm popup/âm thanh khi thuyết trình nhưng vẫn âm thầm nhận file từ máy đã ghim (`pinned`).
+5. **Auto-Update 1 chạm đa nền tảng (Windows / macOS / Linux):** Sinh `.sha256` cho toàn bộ artifact trên `.github/workflows/release.yml` và mở rộng `src-tauri/src/github_update.rs` + `commands.rs` để hỗ trợ kiểm tra, tải, xác thực SHA-256 và mở bộ cài trên cả Windows, macOS (`.dmg`) và Linux (`.AppImage`/`.deb`).
+6. **Tái cấu trúc giao diện `App.tsx` gọn gàng & Bổ sung Integration Tests:** Tách `CommandPalette.tsx` và `PeerChatDrawer.tsx` khỏi `App.tsx`, bổ sung bộ test tự động cho sync conflict/delete, selective file offer và multi-platform update asset selection.
 
 ---
 
 ## 2. Chi tiết kỹ thuật & Danh sách file cần sửa
 
-### Hạng mục 1: Chụp cắt vùng màn hình tương tác (`Ctrl+Shift+S` Region Snipper)
-1. **`src-tauri/src/state.rs`:**
-   - Thêm struct `PendingSnipImage`:
-     ```rust
-     #[derive(Debug, Clone, Serialize)]
-     pub struct PendingSnipImage {
-         pub width: u32,
-         pub height: u32,
-         pub png_base64: String,
-     }
-     ```
-   - Thêm field `pub pending_snip: Mutex<Option<PendingSnipImage>>` vào `AppState` (lưu ảnh chụp gốc và buffer RGBA thô `Mutex<Option<(u32, u32, Vec<u8>)>>` để cắt nhanh không cần giải mã lại).
-2. **`src-tauri/src/lib.rs` (dòng 261–324 & dòng 836–841):**
-   - Tách hàm `pub fn open_region_snipper(app: &AppHandle)`:
-     - Chụp màn hình chính qua `state.platform.capture_primary_screen_rgba()`, lưu `(w, h, rgba)` vào state và mã hóa PNG base64 vào `pending_snip`.
-     - Tạo hoặc hiện cửa sổ Tauri label `"snipper"` (`WebviewWindowBuilder::new(app, "snipper", WebviewUrl::App("index.html?mode=snipper".into()))`) với `fullscreen(true)`, `decorations(false)`, `always_on_top(true)`, `skip_taskbar(true)`.
-   - Cập nhật handler phím tắt `Ctrl+Shift+S` (dòng 261) gọi `open_region_snipper(app)`.
-   - **Quan trọng (dòng 836–841):** Trong `.on_window_event`, chỉ gọi `api.prevent_close()` và `window.hide()` khi `window.label() == "main"`, để cửa sổ `"snipper"` có thể đóng bình thường!
-3. **`src-tauri/src/commands.rs`:**
-   - Thêm 3 commands:
-     - `start_region_snip(app: AppHandle)`: kích hoạt `open_region_snipper(&app)` từ nút bấm trên giao diện chính.
-     - `get_pending_snip(state: State<'_, AppState>) -> Option<PendingSnipImage>`: trả về ảnh đóng băng cho cửa sổ `"snipper"`.
-     - `submit_region_snip(x: u32, y: u32, width: u32, height: u32, app: AppHandle, state: State<'_, AppState>)`: cắt vùng `(x, y, width, height)` từ buffer RGBA gốc, mã hóa PNG bằng crate `png`, đóng cửa sổ `"snipper"`, ghi vào OS Clipboard + `ClipboardRingBuffer` và gọi `broadcast_clipboard_hotkey` gửi tới tất cả máy đang chọn.
-     - `cancel_region_snip(app: AppHandle, state: State<'_, AppState>)`: xóa buffer tạm và đóng cửa sổ `"snipper"`.
-4. **`src/components/RegionSnipper.tsx` (tạo mới) & `src/main.tsx` / `src/App.tsx`:**
-   - Trong `src/main.tsx`: nếu `new URLSearchParams(window.location.search).get("mode") === "snipper"`, render `<RegionSnipper />` thay vì `<App />`.
-   - `RegionSnipper.tsx`: hiển thị ảnh chụp toàn màn hình, thanh công cụ nổi phía trên (nút **Chụp toàn màn hình**, hướng dẫn kéo chuột, nút **Hủy (Esc)**), khung chọn viền cyan `#00D4FF` kèm nhãn kích thước `W × H px` và tự động gửi ngay khi nhả chuột.
-   - Trong `src/App.tsx`: thêm nút **"Chụp vùng màn hình"** cạnh nút gửi Clipboard.
-
----
-
-### Hạng mục 2: Đồng bộ thư mục 2 chiều thời gian thực (`Live Folder Sync / Mirror`)
-1. **`crates/core-transfer/src/protocol.rs` (dòng 80–96):**
+### Hạng mục 1: Live Folder Sync — Đồng bộ xóa, chống xung đột `.conflict` & Nhật ký trực tiếp
+1. **`crates/core-transfer/src/protocol.rs` (dòng 80–98):**
    - Bổ sung vào `WireMessage::TransferOffer`:
      ```rust
      #[serde(default)]
-     pub sync_pair_id: Option<String>,
+     pub sync_base_hash: Option<String>,
+     ```
+   - Thêm control message mới cho đồng bộ thao tác xóa file:
+     ```rust
+     SyncDelete {
+         pair_id: String,
+         sender_device_id: String,
+         relative_path: String,
+     },
      ```
 2. **`crates/core-transfer/src/engine.rs`:**
-   - Thêm `pub async fn send_sync_file(&self, peer_id: &str, sync_pair_id: &str, root_dir: &Path, full_path: &Path) -> Result<String, TransferError>`: tính đường dẫn tương đối `rel_path` so với `root_dir`, gửi file kèm `sync_pair_id: Some(sync_pair_id.to_string())`.
-   - Trong `handle_transfer_offer` (dòng 2190–2215) & `finalize_receive_session` (dòng 2526–2538):
-     - Nếu `sync_pair_id` có giá trị, phát sự kiện `TransferEvent::SyncFileReceived { pair_id, peer_id, rel_path, temp_part_path }` hoặc lưu vào thư mục đồng bộ tương ứng qua callback/resolver `SyncTargetResolver` đăng ký trên `TransferEngine` (tự động ghi đè file đích qua `.ljruidrop.part` -> `fs::rename` và thông báo cho `SyncEchoGuard` bỏ qua sự kiện thay đổi file vừa nhận).
-3. **`src-tauri/src/state.rs`, `src-tauri/src/sync_worker.rs` (tạo mới), `src-tauri/src/commands.rs`, `src/types.ts`, `src/components/SettingsView.tsx`:**
-   - Thêm struct `SyncPairConfig` (`id`, `local_dir`, `peer_id`, `peer_name`, `enabled`, `ignore_patterns`) và `#[serde(default)] pub sync_pairs: Vec<SyncPairConfig>` vào `AppSettings`.
-   - Tạo `src-tauri/src/sync_worker.rs`:
-     - Duy trì `SyncStateTracker` (lưu `HashMap<(String, String), (u64, u64, [u8; 32])>` ánh xạ `(pair_id, rel_path) -> (size, mtime_secs, blake3_hash)` và `echo_suppress: HashMap<(String, String), [u8; 32]>`).
-     - Chạy nền mỗi 3 giây: quét thư mục của các `sync_pairs` đang bật (bỏ qua `ignore_patterns` như `.git`, `node_modules`, `target`, `*.ljruidrop.part`, `*.ljruipart`), phát hiện file mới hoặc thay đổi nội dung (khác BLAKE3 so với lần quét trước và không nằm trong `echo_suppress`) → đẩy sang `peer_id` khi peer đang online & `is_trusted`.
-   - Thêm commands `trigger_folder_sync_now(pair_id: Option<String>)` và UI quản lý **Đồng bộ thư mục 2 chiều (Live Folder Sync)** trong `SettingsView.tsx`.
+   - Mở rộng trait `SyncTargetHandler`:
+     - `resolve_dest_path(&self, pair_id: &str, peer_id: &str, rel_path: &str, base_hash_hex: Option<&str>) -> Option<PathBuf>`: nếu file đích hiện tại trên đĩa có BLAKE3 khác `base_hash_hex` (tức cả 2 bên cùng sửa từ cùng một bản gốc) và khác hash sắp nhận, trả về đường dẫn backup `.conflict-<peer_name>-<unix_ts>` hoặc lưu bản hiện tại sang `.conflict` trước khi ghi đè.
+     - `on_sync_delete_received(&self, pair_id: &str, peer_id: &str, rel_path: &str)`.
+   - Thêm `pub async fn send_sync_delete(&self, peer_id: &str, pair_id: &str, rel_path: &str) -> Result<(), TransferError>` và cập nhật `send_sync_file` nhận thêm `base_hash_hex: Option<String>`.
+   - Xử lý `WireMessage::SyncDelete` trong `handle_incoming_connection`.
+3. **`src-tauri/src/state.rs`, `src-tauri/src/sync_worker.rs`, `src-tauri/src/commands.rs`, `src/types.ts`, `src/components/SettingsView.tsx`:**
+   - Thêm `#[serde(default)] pub sync_deletes: bool` vào `SyncPairConfig`.
+   - Trong `sync_worker.rs`:
+     - Theo dõi các file đã biến mất giữa 2 lần quét (`deleted_paths`); nếu `pair.sync_deletes == true`, gửi `send_sync_delete` sang `peer_id` và ghi nhận vào `echo_suppress_deletes`.
+     - Duy trì ring buffer 30 dòng `SyncActivityLog` (`timestamp`, `pair_id`, `action`: `"sent" | "received" | "deleted" | "conflict"`, `rel_path`, `detail`) và expose command `get_sync_activity_logs`.
+   - Cập nhật `SettingsView.tsx`: thêm checkbox **"Đồng bộ cả thao tác xóa tệp"** và bảng **Nhật ký đồng bộ trực tiếp** ngay dưới danh sách cặp thư mục.
 
 ---
 
-### Hạng mục 3: Web Drop HTTPS cục bộ, Dán Clipboard 1 chạm & Web Share Target
-1. **`src-tauri/Cargo.toml`:**
-   - Thêm `rcgen = "0.13"`, `rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }`, `tokio-rustls = "0.26"`.
-2. **`src-tauri/src/web_drop.rs`:**
-   - Thêm tham số `use_https: bool` cho `start_web_drop_server`:
-     - Khi `use_https == true`: dùng `rcgen::generate_simple_self_signed(vec![lan_ip.clone(), "localhost".to_string()])` tạo chứng chỉ TLS tự ký trong RAM, bọc `TcpStream` bằng `tokio_rustls::TlsAcceptor`, sinh URL `https://{lan_ip}:{port}/?token={token}` và phục vụ thêm route `GET /ca.crt` (tải chứng chỉ PEM).
-   - **Web Share Target & Multipart Upload:**
-     - Cập nhật `GET /manifest.webmanifest` bổ sung `"share_target"` (`action: "/share-target"`, `method: "POST"`, `enctype: "multipart/form-data"`).
-     - Thêm handler `POST /share-target`: phân tích `multipart/form-data` để lưu các tệp chia sẻ từ menu Share của iOS/Android vào `download_dir` và đẩy `text`/`url` chia sẻ vào Clipboard PC, sau đó trả về trang xác nhận/chuyển hướng về `/?token=...`.
-   - **Dán Clipboard 1 chạm trên Mobile (`render_mobile_page`):**
-     - Bổ sung nút **"📋 Dán & Gửi ngay từ Clipboard"** dùng `navigator.clipboard.readText()` (tự động gửi `POST /api/clipboard` ngay sau khi đọc, có fallback thông báo hướng dẫn dán thủ công nếu trình duyệt chặn).
-3. **`src-tauri/src/commands.rs`, `src/types.ts`, `src/components/WebDropModal.tsx`:**
-   - Cập nhật `start_web_drop(shared_paths: Vec<String>, use_https: Option<bool>)` và thêm nút chuyển đổi **HTTP / HTTPS (Mở khóa Clipboard & Share PWA)** kèm nút tải chứng chỉ trong `WebDropModal.tsx`.
+### Hạng mục 2: Command Palette (`Ctrl+K`) & Kéo-thả trực tiếp lên thẻ thiết bị Sidebar
+1. **`src/components/CommandPalette.tsx` (tạo mới):**
+   - Giao diện hộp tìm kiếm nổi (`Ctrl+K` hoặc nút kính lúp trên thanh tiêu đề), hỗ trợ phím mũi tên `↑/↓`, `Enter` và `Esc`.
+   - Danh sách lệnh động:
+     - Chuyển nhanh sang từng thiết bị trực tuyến (kèm trạng thái Online/Pinned).
+     - Gửi tệp / Gửi thư mục / Gửi Clipboard ngay (`Ctrl+Shift+D`).
+     - Chụp cắt vùng màn hình (`Ctrl+Shift+S`).
+     - Mở Web Drop QR (HTTP / HTTPS).
+     - Ép đồng bộ toàn bộ thư mục ngay (`trigger_folder_sync_now`).
+     - Chạy đo băng thông LAN (`run_lan_benchmark`) hoặc bật/tắt Chế độ Tập trung (`Quiet Mode`).
+2. **`src/App.tsx`:**
+   - Đăng ký phím tắt `Ctrl+K` / `Cmd+K` mở `CommandPalette`.
+   - Trên mỗi thẻ thiết bị ở Sidebar: hỗ trợ HTML5 drag-and-drop (`onDragOver`, `onDrop`) và Tauri drag-drop theo tọa độ vùng thẻ để thả file trực tiếp lên đúng máy đó và gửi ngay lập tức.
 
 ---
 
-### Hạng mục 4: Công cụ đo băng thông & chẩn đoán nghẽn mạng LAN (`LAN Benchmark`)
-1. **`crates/core-transfer/src/protocol.rs` (dòng 135–145):**
-   - Thêm các control message tương thích ngược:
+### Hạng mục 3: Luồng Chat E2EE theo từng thiết bị & Chọn lọc file trước khi nhận
+1. **`src/components/PeerChatDrawer.tsx` (tạo mới) & `src/App.tsx`:**
+   - Lưu lịch sử tin nhắn `QuickText` trong phiên RAM theo `peer_id` (`Record<string, ChatMessage[]>` gồm cả chiều gửi đi và chiều nhận về).
+   - Cho phép mở khung **Trao đổi nhanh E2EE** với thiết bị đang chọn: hiển thị bong bóng hội thoại, tự động nhận diện URL (nút mở nhanh) và khối code (nút sao chép 1 chạm), không bị mất tin cũ khi có tin mới đến.
+2. **`crates/core-transfer/src/protocol.rs`, `crates/core-transfer/src/engine.rs`, `src-tauri/src/commands.rs`, `src/components/Modals.tsx`:**
+   - Trong `WireMessage::TransferAccept` (dòng 96–100):
      ```rust
-     BenchmarkPing { nonce: u64 },
-     BenchmarkPong { nonce: u64 },
-     BenchmarkSink { total_bytes: u64 },
-     BenchmarkAck { received_bytes: u64, elapsed_ms: u64 },
+     #[serde(default)]
+     pub skipped_file_indices: Vec<u32>,
      ```
-2. **`crates/core-transfer/src/engine.rs`:**
-   - Thêm struct `LanBenchmarkReport`:
-     ```rust
-     #[derive(Debug, Clone, Serialize, Deserialize)]
-     pub struct LanBenchmarkReport {
-         pub peer_id: String,
-         pub peer_name: String,
-         pub latency_ms: f64,
-         pub jitter_ms: f64,
-         pub throughput_mb_s: f64,
-         pub throughput_mbps: f64,
-         pub bytes_sent: u64,
-         pub duration_ms: u64,
-         pub streams_used: u8,
-         pub diagnosis: String,
-     }
-     ```
-   - Xử lý `BenchmarkPing` và `BenchmarkSink` trong `handle_incoming_connection` (đọc luồng dữ liệu mã hóa và hủy bỏ ngay trên RAM, không ghi đĩa).
-   - Triển khai `pub async fn run_lan_benchmark(&self, peer_id: &str, size_mb: u64, streams: u8) -> Result<LanBenchmarkReport, TransferError>`:
-     - Đo 5 vòng `BenchmarkPing`/`BenchmarkPong` để tính `latency_ms` trung bình và `jitter_ms`.
-     - Mở song song `streams` (mặc định 4) kết nối mã hóa X25519/AES-256-GCM truyền `size_mb` MB (mặc định 128 MB) từ buffer RAM tái sử dụng để đo chính xác thông lượng E2EE thực tế trên mạng LAN/Wi-Fi.
-3. **`src-tauri/src/commands.rs`, `src/types.ts`, `src/components/SettingsView.tsx`:**
-   - Expose command `run_lan_benchmark(peer_id: String, size_mb: Option<u64>)` và hiển thị thẻ **Chẩn đoán & Đo tốc độ mạng LAN** trong `SettingsView.tsx`.
+   - Trong `TransferEngine::respond_to_offer` & `handle_transfer_offer`: cho phép người nhận truyền danh sách `skipped_files: Vec<u32>` để bỏ qua các tệp không muốn tải (cả phía nhận và phía gửi tự động bỏ qua các `file_index` này mà không báo lỗi).
+   - Trong `IncomingOfferModal` (`src/components/Modals.tsx`): thêm checkbox chọn/bỏ chọn từng tệp (và nút Chọn tất cả / Bỏ chọn tất cả), hiển thị tổng dung lượng thực tế sẽ tải.
 
 ---
 
-### Hạng mục 5: Quy tắc tự động riêng cho từng thiết bị (`Per-Peer Rules & Custom Folder`)
-1. **`crates/core-transfer/src/pairing.rs` (dòng 11–104):**
-   - Mở rộng `TrustedPeer`:
-     ```rust
-     #[derive(Debug, Clone, Serialize, Deserialize)]
-     pub struct TrustedPeer {
-         pub device_id: String,
-         pub device_name: String,
-         pub identity_pubkey_hex: String,
-         pub paired_at: u64,
-         #[serde(default)]
-         pub alias: Option<String>,
-         #[serde(default)]
-         pub custom_download_dir: Option<String>,
-         #[serde(default)]
-         pub auto_accept_override: Option<bool>,
-         #[serde(default)]
-         pub pinned: bool,
-     }
-     ```
-   - Thêm `TrustedPeerStore::get_peer(&self, device_id: &str) -> Option<TrustedPeer>` và `TrustedPeerStore::update_peer_rules(...)`.
-2. **`crates/core-transfer/src/discovery.rs` & `crates/core-transfer/src/engine.rs`:**
-   - Trong `PeerInfo` (`discovery.rs` dòng 22–31): thêm `#[serde(default)] pub alias: Option<String>` và `#[serde(default)] pub pinned: bool`; ưu tiên sắp xếp thiết bị `pinned` lên đầu danh sách.
-   - Trong `TransferEngine::handle_transfer_offer` (`engine.rs` dòng 2148–2200):
-     - Nếu `trusted_peer` có `auto_accept_override == Some(val)` thì dùng `val` thay cho `auto_accept` toàn cục.
-     - Nếu `trusted_peer` có `custom_download_dir` hợp lệ thì lưu file nhận từ máy đó vào thư mục riêng thay vì `download_dir` mặc định.
-   - Thêm `TransferEngine::update_trusted_peer_rules(...)` + command Tauri `update_trusted_peer_rules`.
-3. **`src/types.ts`, `src/App.tsx`, `src/components/SettingsView.tsx`:**
-   - Hiển thị `peer.alias || peer.device_name` và biểu tượng ghim trên Sidebar (`App.tsx`).
-   - Trong danh sách **Thiết bị tin cậy** của `SettingsView.tsx`: bổ sung nút mở rộng cấu hình từng máy (Biệt danh, Thư mục lưu riêng + nút chọn thư mục, Chế độ nhận file: `Theo cài đặt chung` / `Luôn tự động nhận` / `Luôn hỏi xác nhận`, và Ghim lên đầu).
+### Hạng mục 4: Adaptive Multi-Stream & Chế độ Tập trung (`Quiet / Focus Mode`)
+1. **`crates/core-transfer/src/protocol.rs` & `crates/core-transfer/src/engine.rs`:**
+   - Nâng trần `MAX_PARALLEL_STREAMS` lên `8` (mặc định `4`), thêm `AtomicU8` `preferred_parallel_streams` trên `TransferEngine` (tự động điều chỉnh: `2` luồng nếu Wi-Fi < 150 Mbps, `4` luồng cho mạng thường, `6`–`8` luồng khi LAN >= 1000 Mbps hoặc đạt > 80 MB/s khi benchmark).
+2. **`src-tauri/src/state.rs`, `src-tauri/src/lib.rs`, `src/App.tsx`, `src/components/SettingsView.tsx`:**
+   - Thêm `#[serde(default)] pub focus_mode: bool` vào `AppSettings`.
+   - Khi `focus_mode == true`: tắt âm thanh thông báo (`sound_notifications`) và không bật popup nổi `IncomingOfferModal` (trừ khi thiết bị gửi đã được ghim `pinned` và bật tự động nhận). Thêm nút bật/tắt nhanh **Chế độ Tập trung** trên thanh tiêu đề `App.tsx` và trong `SettingsView.tsx`.
 
 ---
 
-### Hạng mục 6: Hoàn thiện hỗ trợ đa nền tảng macOS & Linux (`unix.rs` + CI/CD Matrix)
-1. **`crates/platform-bridge/Cargo.toml` & `crates/platform-bridge/src/unix.rs`:**
-   - Thêm dependency `png = "0.17"` cho `#[cfg(unix)]` trong `crates/platform-bridge/Cargo.toml`.
-   - Hoàn thiện `UnixPlatform` (`crates/platform-bridge/src/unix.rs`):
-     - `set_auto_start` / `is_auto_start_enabled`: hỗ trợ macOS `~/Library/LaunchAgents/vn.id.ljrui.ljruidrop.plist` và Linux `~/.config/autostart/ljruidrop.desktop`.
-     - `get_lan_link_info`: đọc thông số card mạng thực tế từ `/sys/class/net/*/speed` + `/sys/class/net/*/wireless` trên Linux, và `networksetup`/`ifconfig` trên macOS.
-     - `capture_primary_screen_rgba`: gọi `screencapture -x -t png` trên macOS hoặc `grim` / `gnome-screenshot` / `import` trên Linux rồi giải mã PNG sang `(u32, u32, Vec<u8>)`.
-2. **`.github/workflows/ci.yml` & `.github/workflows/release.yml`:**
-   - Mở rộng CI & Release sang ma trận 3 hệ điều hành (`windows-latest`, `macos-latest`, `ubuntu-latest` với các gói `libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf`) để tự động xuất bản bộ cài cho Windows, macOS và Linux khi đẩy tag `v*`.
+### Hạng mục 5: Auto-Update 1 chạm đa nền tảng (Windows / macOS / Linux)
+1. **`.github/workflows/release.yml` (dòng 76–93):**
+   - Bổ sung tạo tệp checksum `.sha256` cho cả `LjruiDrop-macOS.dmg.sha256`, `LjruiDrop-Linux.AppImage.sha256` và `LjruiDrop-Linux.deb.sha256`.
+2. **`src-tauri/src/github_update.rs` & `src-tauri/src/commands.rs`:**
+   - Mở rộng `select_update_asset_for_current_os(assets)` chọn đúng tệp theo `#[cfg(target_os = "...")]`:
+     - Windows: `ljruidrop.exe`
+     - macOS: `LjruiDrop-macOS.dmg` (kèm khớp `LjruiDrop-macOS.dmg.sha256`)
+     - Linux: `LjruiDrop-Linux.AppImage` (kèm khớp `LjruiDrop-Linux.AppImage.sha256`)
+   - Cho phép tải và xác thực SHA-256 trên cả 3 hệ điều hành; trên macOS/Linux khi bấm `apply_staged_update`, tự mở `.dmg` (qua `open`) hoặc cấp quyền thực thi `+x` cho `.AppImage` và mở thư mục chứa bản cập nhật.
 
 ---
 
-### Hạng mục 7: Cập nhật Logo & Bộ Icon ứng dụng mới (`picture/logo-ljruidrop.png`)
-1. **Tái tạo toàn bộ icon Tauri (`src-tauri/icons/*`):**
-   - Chạy lệnh `npx tauri icon picture/logo-ljruidrop.png` để cập nhật đồng bộ `icon.ico` (file `.exe` & bộ cài NSIS), `icon.icns` (macOS), `icon.png` / `32x32.png` / `128x128.png` / `128x128@2x.png` (System Tray & icon nhúng trong `src-tauri/src/web_drop.rs` dòng 82 cho PWA di động).
-2. **Cập nhật logo giao diện (`public/logo-ljruidrop.png`):**
-   - Resize `picture/logo-ljruidrop.png` (`4.20 MB`) về `512x512` PNG (bằng PowerShell `System.Drawing` hoặc fallback copy trực tiếp) ghi đè sang `public/logo-ljruidrop.png` để cập nhật hình hiển thị ở thanh tiêu đề `App.tsx`, `SettingsView.tsx`, `OnboardingWizard.tsx` và `README.md`.
+### Hạng mục 6: Tách gọn `App.tsx` & Kiểm thử tự động
+- Tách `CommandPalette.tsx` và `PeerChatDrawer.tsx` để giữ `App.tsx` sạch sẽ, dễ bảo trì.
+- Bổ sung unit tests cho: đồng bộ xóa & phát hiện xung đột `.conflict`, lọc `skipped_file_indices`, chọn asset cập nhật theo OS và phân giải checksum `.sha256`.
 
 ---
 
 ## 3. Phạm vi KHÔNG được đụng tới
-- Không thay đổi cấu trúc bắt tay mã hóa X25519/Ed25519/AES-256-GCM trong `crates/core-crypto/src/session.rs` hay cách dẫn xuất khóa `derive_room_psk`.
-- Không làm hỏng cơ chế Auto-Update 1 chạm (`apply_staged_update`) và `OnboardingWizard.tsx`.
+- Không thay đổi bắt tay mật mã X25519/Ed25519/AES-256-GCM trong `crates/core-crypto/src/session.rs` hay `derive_room_psk`.
+- Không làm hỏng logo & bộ icon vừa cập nhật trong `src-tauri/icons/*` và `public/logo-ljruidrop.png`.
 - Không commit `private-keys/`, `release/`, `target/`, `agy_*.txt`.
 
 ---
 
 ## 4. Lệnh kiểm tra, build & đẩy Git
-1. Sinh lại bộ icon & cập nhật logo giao diện:
-   ```powershell
-   npx tauri icon picture/logo-ljruidrop.png
-   ```
-   (Kèm resize `picture/logo-ljruidrop.png` về `512x512` PNG ghi ra `public/logo-ljruidrop.png`).
-2. Bump version lên `1.6.0` trong `Cargo.toml`, `package.json`, `src-tauri/tauri.conf.json`.
-3. Chạy unit tests & frontend build kiểm tra:
+1. Bump version lên `1.7.0` trong `Cargo.toml`, `package.json`, `src-tauri/tauri.conf.json`.
+2. Chạy unit tests & frontend build kiểm tra:
    ```powershell
    cargo test --workspace
    npm run build
    ```
-4. Build đóng gói NSIS kiểm chứng trên Windows:
+3. Build đóng gói NSIS kiểm chứng trên Windows:
    ```powershell
    npx tauri build --bundles nsis
    ```
-5. Commit & Push lên GitHub:
+4. Commit & Push lên GitHub:
    ```powershell
    git add -A
-   git commit -m "Release v1.6.0: Interactive Region Snipper, 2-way Live Folder Sync, HTTPS + Share Target Web Drop, LAN Throughput Benchmark, Per-Peer Rules, macOS/Linux support & updated logo"
+   git commit -m "Release v1.7.0: Conflict-Safe & Delete Live Sync, Ctrl+K Command Palette, Per-Peer E2EE Chat & Selective File Accept, Adaptive Streams, Focus Mode & Cross-Platform Auto-Update"
    git push origin main
    ```
