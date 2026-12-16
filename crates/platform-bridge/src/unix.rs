@@ -67,4 +67,10 @@ impl PlatformProvider for UnixPlatform {
         // shortcut: Unix LAN speed probe stub; read /sys/class/net/*/speed when targeting Linux
         None
     }
+
+    fn capture_primary_screen_rgba(&self) -> Result<(u32, u32, Vec<u8>), PlatformError> {
+        Err(PlatformError::OsIntegration(
+            "Chụp màn hình Ctrl+Shift+S hiện chỉ hỗ trợ trên Windows".to_string(),
+        ))
+    }
 }

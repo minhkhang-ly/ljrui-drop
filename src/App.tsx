@@ -22,6 +22,7 @@ import {
   Minimize2,
   Minus,
   Pause,
+  Pin,
   Play,
   Plug,
   QrCode,
@@ -59,6 +60,7 @@ import {
   type GithubUpdateInfo,
   type GithubUpdateProgress,
   type IncomingOfferEvent,
+  type IncompleteTransferInfo,
   type LanLinkInfo,
   type LicenseStatus,
   type PeerInfo,
@@ -66,6 +68,7 @@ import {
   type SecurityShieldStats,
   type TransferHistoryItem,
   type TransferProgressEvent,
+  type TrustedPeer,
   type WebDropReceivedNotice,
 } from "./types";
 import { playNotificationSound } from "./utils/sound";
@@ -75,10 +78,12 @@ const MAX_SPARKLINE_SAMPLES = 24;
 
 export default function App() {
   const [license, setLicense] = useState<LicenseStatus | null>(null);
-  const [appVersion, setAppVersion] = useState("1.4.1");
+  const [appVersion, setAppVersion] = useState("1.5.0");
   const [deviceInfo, setDeviceInfo] = useState<DeviceInfo | null>(null);
   const [peers, setPeers] = useState<PeerInfo[]>([]);
-  const [selectedPeerId, setSelectedPeerId] = useState<string | null>(null);
+  const [selectedPeerIds, setSelectedPeerIds] = useState<string[]>([]);
+  const [trustedPeers, setTrustedPeers] = useState<TrustedPeer[]>([]);
+  const [incompleteTransfers, setIncompleteTransfers] = useState<IncompleteTransferInfo[]>([]);
   const [activeTab, setActiveTab] = useState<Tab>("transfer");
   const [transfers, setTransfers] = useState<Record<string, TransferProgressEvent>>({});
   const [speedSeries, setSpeedSeries] = useState<Record<string, number[]>>({});
@@ -135,8 +140,10 @@ export default function App() {
   const [pinBusy, setPinBusy] = useState(false);
   const [incomingOffer, setIncomingOffer] = useState<IncomingOfferEvent | null>(null);
 
-  const selectedPeerRef = useRef<string | null>(null);
-  selectedPeerRef.current = selectedPeerId;
+  const selectedPeerIdsRef = useRef<string[]>([]);
+  selectedPeerIdsRef.current = selectedPeerIds;
+  const peersRef = useRef<PeerInfo[]>([]);
+  peersRef.current = peers;
   const soundEnabledRef = useRef<boolean>(true);
   soundEnabledRef.current = settings?.sound_notifications ?? true;
 
@@ -154,21 +161,37 @@ export default function App() {
   useEffect(() => {
     (async () => {
       try {
-        const [lic, dev, peerList, hist, clipHist, cfg, queued, ips, fwReady, ver, shield, link] =
-          await Promise.all([
-            invoke<LicenseStatus>("get_license_status"),
-            invoke<DeviceInfo>("get_device_info"),
-            invoke<PeerInfo[]>("get_peers"),
-            invoke<TransferHistoryItem[]>("get_transfer_history"),
-            invoke<ClipboardHistoryItem[]>("get_clipboard_history"),
-            invoke<AppSettings>("get_settings"),
-            invoke<string[]>("take_pending_send_paths"),
-            invoke<string[]>("get_local_ips"),
-            invoke<boolean>("get_firewall_status"),
-            invoke<string>("get_app_version"),
-            invoke<SecurityShieldStats>("get_security_shield_stats"),
-            invoke<LanLinkInfo | null>("get_lan_link_info").catch(() => null),
-          ]);
+        const [
+          lic,
+          dev,
+          peerList,
+          hist,
+          clipHist,
+          cfg,
+          queued,
+          ips,
+          fwReady,
+          ver,
+          shield,
+          link,
+          trusted,
+          incomplete,
+        ] = await Promise.all([
+          invoke<LicenseStatus>("get_license_status"),
+          invoke<DeviceInfo>("get_device_info"),
+          invoke<PeerInfo[]>("get_peers"),
+          invoke<TransferHistoryItem[]>("get_transfer_history"),
+          invoke<ClipboardHistoryItem[]>("get_clipboard_history"),
+          invoke<AppSettings>("get_settings"),
+          invoke<string[]>("take_pending_send_paths"),
+          invoke<string[]>("get_local_ips"),
+          invoke<boolean>("get_firewall_status"),
+          invoke<string>("get_app_version"),
+          invoke<SecurityShieldStats>("get_security_shield_stats"),
+          invoke<LanLinkInfo | null>("get_lan_link_info").catch(() => null),
+          invoke<TrustedPeer[]>("get_trusted_peers").catch(() => []),
+          invoke<IncompleteTransferInfo[]>("get_incomplete_transfers").catch(() => []),
+        ]);
         setLicense(lic);
         setDeviceInfo(dev);
         setPeers(peerList);
@@ -180,6 +203,8 @@ export default function App() {
         setAppVersion(ver);
         setShieldStats(shield);
         setLanLinkInfo(link);
+        setTrustedPeers(trusted);
+        setIncompleteTransfers(incomplete);
         if (queued.length > 0) setPendingContextPaths(queued);
       } catch (err) {
         showToast(`Lỗi khởi tạo: ${String(err)}`, "error");
@@ -211,26 +236,51 @@ export default function App() {
     };
   }, []);
 
-  // Auto-select first online peer if none selected or current selection went offline
+  // Sync selectedPeerIds against discovered peers & keep backend updated for hotkeys
   useEffect(() => {
-    const current = peers.find((p) => p.device_id === selectedPeerId);
-    if (current && current.online) return;
-    const firstOnline = peers.find((p) => p.online);
-    if (firstOnline) {
-      setSelectedPeerId(firstOnline.device_id);
-    }
-  }, [peers, selectedPeerId]);
+    const validSet = new Set(peers.map((p) => p.device_id));
+    setSelectedPeerIds((prev) => {
+      const filtered = prev.filter((id) => validSet.has(id));
+      const onlineFiltered = filtered.filter(
+        (id) => peers.find((p) => p.device_id === id)?.online,
+      );
+      if (onlineFiltered.length > 0) {
+        return filtered.length === prev.length ? prev : filtered;
+      }
+      const firstOnline = peers.find((p) => p.online);
+      if (firstOnline) {
+        return filtered.includes(firstOnline.device_id) ? filtered : [firstOnline.device_id];
+      }
+      return filtered.length === prev.length ? prev : filtered;
+    });
+  }, [peers]);
 
-  // Keep backend aware of selected peer (for Ctrl+Shift+D, Hot Drop, & Live Clipboard Sync)
+  const selectedOnlinePeers = useMemo(
+    () => peers.filter((p) => p.online && selectedPeerIds.includes(p.device_id)),
+    [peers, selectedPeerIds],
+  );
+
+  const selectedPeers = useMemo(
+    () => peers.filter((p) => selectedPeerIds.includes(p.device_id)),
+    [peers, selectedPeerIds],
+  );
+
+  // Keep backend aware of selected peers (for Ctrl+Shift+D, Ctrl+Shift+S, Hot Drop & Live Clipboard Sync)
   useEffect(() => {
-    void invoke("set_selected_peer", { peerId: selectedPeerId }).catch(() => {});
-  }, [selectedPeerId]);
+    const onlineIds = selectedOnlinePeers.map((p) => p.device_id);
+    void invoke("set_selected_peers", { peerIds: onlineIds }).catch(() => {});
+  }, [selectedOnlinePeers]);
 
   // Subscribe to backend real-time events + Tauri v2 native drag-drop
   useEffect(() => {
     const unsubs: Array<() => void> = [];
 
     (async () => {
+      unsubs.push(
+        await listen<string>("ljruidrop://network-fingerprint-updated", (e) => {
+          setLicense((prev) => (prev ? { ...prev, network_fingerprint: e.payload } : prev));
+        }),
+      );
       unsubs.push(
         await listen<PeerInfo[]>("ljruidrop://peers", (e) => setPeers(e.payload)),
       );
@@ -268,9 +318,10 @@ export default function App() {
         await listen<{ peer_id: string; peer_name: string }>(
           "ljruidrop://peer-paired",
           (e) => {
-            setPinDisplay(null);
-            setPinInput(null);
-            showToast(`Đã ghép đôi tin cậy với ${e.payload.peer_name}`);
+          setPinDisplay(null);
+          setPinInput(null);
+          void invoke<TrustedPeer[]>("get_trusted_peers").then(setTrustedPeers).catch(() => {});
+          showToast(`Đã ghép đôi tin cậy với ${e.payload.peer_name}`);
           },
         ),
       );
@@ -333,9 +384,12 @@ export default function App() {
         }),
       );
       unsubs.push(
-        await listen<TransferHistoryItem[]>("ljruidrop://history-updated", (e) =>
-          setHistory(e.payload),
-        ),
+        await listen<TransferHistoryItem[]>("ljruidrop://history-updated", (e) => {
+          setHistory(e.payload);
+          void invoke<IncompleteTransferInfo[]>("get_incomplete_transfers")
+            .then(setIncompleteTransfers)
+            .catch(() => {});
+        }),
       );
       unsubs.push(
         await listen<AppSettings>("ljruidrop://settings-updated", (e) =>
@@ -365,15 +419,20 @@ export default function App() {
           const droppedPaths = event.payload.paths;
           if (!droppedPaths || droppedPaths.length === 0) return;
 
-          const target = selectedPeerRef.current;
-          if (!target) {
+          const targets = peersRef.current.filter(
+            (p) => p.online && selectedPeerIdsRef.current.includes(p.device_id),
+          );
+          if (targets.length === 0) {
             showToast(
-              "Hãy chọn một thiết bị đang trực tuyến ở cột trái trước khi thả tệp.",
+              "Hãy chọn ít nhất một thiết bị đang trực tuyến ở cột trái trước khi thả tệp.",
               "error",
             );
             return;
           }
-          await triggerSendPaths(target, droppedPaths);
+          await triggerSendPaths(
+            targets.map((p) => p.device_id),
+            droppedPaths,
+          );
         }
       });
       unsubs.push(unlistenDrop);
@@ -383,11 +442,6 @@ export default function App() {
       unsubs.forEach((fn) => fn());
     };
   }, []);
-
-  const selectedPeer = useMemo(
-    () => peers.find((p) => p.device_id === selectedPeerId) ?? null,
-    [peers, selectedPeerId],
-  );
 
   const activeTransfers = useMemo(
     () => Object.values(transfers).reverse(),
@@ -399,18 +453,31 @@ export default function App() {
     [receivedNote],
   );
 
-  async function triggerSendPaths(peerId: string, paths: string[]) {
-    if (paths.length === 0) return;
-    try {
-      await invoke<string>("send_paths", { peerId, paths });
-    } catch (err) {
-      showToast(`Gửi thất bại: ${String(err)}`, "error");
+  function togglePeerSelection(peerId: string) {
+    setSelectedPeerIds((prev) =>
+      prev.includes(peerId) ? prev.filter((id) => id !== peerId) : [...prev, peerId],
+    );
+  }
+
+  async function triggerSendPaths(peerIds: string[], paths: string[]) {
+    if (paths.length === 0 || peerIds.length === 0) return;
+    const results = await Promise.allSettled(
+      peerIds.map((peerId) => invoke<string>("send_paths", { peerId, paths })),
+    );
+    const failed = results.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+    if (failed.length > 0 && failed.length === results.length) {
+      showToast(`Gửi thất bại: ${String(failed[0].reason)}`, "error");
+    } else if (failed.length > 0) {
+      showToast(
+        `Đã gửi tới ${results.length - failed.length}/${results.length} máy (${failed.length} lỗi)`,
+        "error",
+      );
     }
   }
 
   async function pickAndSend(directory: boolean) {
-    if (!selectedPeer || !selectedPeer.online) {
-      showToast("Vui lòng chọn một thiết bị đang trực tuyến.", "error");
+    if (selectedOnlinePeers.length === 0) {
+      showToast("Vui lòng chọn ít nhất một thiết bị đang trực tuyến.", "error");
       return;
     }
     const chosen = await open({
@@ -420,19 +487,32 @@ export default function App() {
     });
     if (!chosen) return;
     const paths = Array.isArray(chosen) ? chosen : [chosen];
-    await triggerSendPaths(selectedPeer.device_id, paths);
+    await triggerSendPaths(
+      selectedOnlinePeers.map((p) => p.device_id),
+      paths,
+    );
   }
 
   async function handleSendClipboard() {
-    if (!selectedPeer || !selectedPeer.online) {
-      showToast("Vui lòng chọn một thiết bị đang trực tuyến.", "error");
+    if (selectedOnlinePeers.length === 0) {
+      showToast("Vui lòng chọn ít nhất một thiết bị đang trực tuyến.", "error");
       return;
     }
-    try {
-      await invoke<string>("send_clipboard", { peerId: selectedPeer.device_id });
-      showToast(`Đã gửi Clipboard tới ${selectedPeer.device_name}`);
-    } catch (err) {
-      showToast(String(err), "error");
+    const results = await Promise.allSettled(
+      selectedOnlinePeers.map((peer) =>
+        invoke<string>("send_clipboard", { peerId: peer.device_id }),
+      ),
+    );
+    const okCount = results.filter((r) => r.status === "fulfilled").length;
+    if (okCount === 0) {
+      const firstErr = results[0] as PromiseRejectedResult;
+      showToast(String(firstErr.reason), "error");
+    } else {
+      const targetLabel =
+        selectedOnlinePeers.length === 1
+          ? selectedOnlinePeers[0].device_name
+          : `${okCount}/${selectedOnlinePeers.length} máy`;
+      showToast(`Đã gửi Clipboard tới ${targetLabel}`);
     }
   }
 
@@ -446,18 +526,25 @@ export default function App() {
   }
 
   async function handleResendClipboardItem(id: string) {
-    if (!selectedPeer || !selectedPeer.online) {
-      showToast("Vui lòng chọn một thiết bị đang trực tuyến.", "error");
+    if (selectedOnlinePeers.length === 0) {
+      showToast("Vui lòng chọn ít nhất một thiết bị đang trực tuyến.", "error");
       return;
     }
-    try {
-      await invoke("resend_clipboard_history_item", {
-        id,
-        peerId: selectedPeer.device_id,
-      });
-      showToast(`Đã gửi lại Clipboard tới ${selectedPeer.device_name}`);
-    } catch (err) {
-      showToast(String(err), "error");
+    const results = await Promise.allSettled(
+      selectedOnlinePeers.map((peer) =>
+        invoke("resend_clipboard_history_item", { id, peerId: peer.device_id }),
+      ),
+    );
+    const okCount = results.filter((r) => r.status === "fulfilled").length;
+    if (okCount === 0) {
+      const firstErr = results[0] as PromiseRejectedResult;
+      showToast(String(firstErr.reason), "error");
+    } else {
+      const targetLabel =
+        selectedOnlinePeers.length === 1
+          ? selectedOnlinePeers[0].device_name
+          : `${okCount}/${selectedOnlinePeers.length} máy`;
+      showToast(`Đã gửi lại Clipboard tới ${targetLabel}`);
     }
   }
 
@@ -474,20 +561,32 @@ export default function App() {
   async function handleSendQuickNote() {
     const trimmed = quickNoteInput.trim();
     if (!trimmed || sendingNote) return;
-    if (!selectedPeer || !selectedPeer.online) {
-      showToast("Vui lòng chọn một thiết bị đang trực tuyến.", "error");
+    if (selectedOnlinePeers.length === 0) {
+      showToast("Vui lòng chọn ít nhất một thiết bị đang trực tuyến.", "error");
       return;
     }
     setSendingNote(true);
     try {
-      await invoke<string>("send_quick_text", {
-        peerId: selectedPeer.device_id,
-        text: trimmed,
-      });
-      setQuickNoteInput("");
-      showToast(`Đã gửi ghi chú tới ${selectedPeer.device_name}`);
-    } catch (err) {
-      showToast(`Gửi ghi chú thất bại: ${String(err)}`, "error");
+      const results = await Promise.allSettled(
+        selectedOnlinePeers.map((peer) =>
+          invoke<string>("send_quick_text", {
+            peerId: peer.device_id,
+            text: trimmed,
+          }),
+        ),
+      );
+      const okCount = results.filter((r) => r.status === "fulfilled").length;
+      if (okCount > 0) {
+        setQuickNoteInput("");
+        const targetLabel =
+          selectedOnlinePeers.length === 1
+            ? selectedOnlinePeers[0].device_name
+            : `${okCount}/${selectedOnlinePeers.length} máy`;
+        showToast(`Đã gửi ghi chú tới ${targetLabel}`);
+      } else {
+        const firstErr = results[0] as PromiseRejectedResult;
+        showToast(`Gửi ghi chú thất bại: ${String(firstErr.reason)}`, "error");
+      }
     } finally {
       setSendingNote(false);
     }
@@ -518,6 +617,39 @@ export default function App() {
       await invoke("request_pairing", { peerId: peer.device_id });
     } catch (err) {
       showToast(`Không thể gửi yêu cầu ghép đôi: ${String(err)}`, "error");
+    }
+  }
+
+  async function handleTrustPeerDirect(peer: PeerInfo) {
+    try {
+      await invoke("trust_peer_direct", { peerId: peer.device_id });
+      const list = await invoke<TrustedPeer[]>("get_trusted_peers");
+      setTrustedPeers(list);
+      showToast(`Đã ghim khóa Ed25519 của ${peer.device_name}`);
+    } catch (err) {
+      showToast(`Ghim tin cậy thất bại: ${String(err)}`, "error");
+    }
+  }
+
+  async function handleRemoveTrustedPeer(deviceId: string) {
+    try {
+      const list = await invoke<TrustedPeer[]>("remove_trusted_peer", { deviceId });
+      setTrustedPeers(list);
+      showToast("Đã gỡ khóa Ed25519 khỏi danh sách tin cậy");
+    } catch (err) {
+      showToast(`Không thể gỡ khóa: ${String(err)}`, "error");
+    }
+  }
+
+  async function handleDiscardIncomplete(checkpointPath: string) {
+    try {
+      const next = await invoke<IncompleteTransferInfo[]>("discard_incomplete_transfer", {
+        checkpointPath,
+      });
+      setIncompleteTransfers(next);
+      showToast("Đã xóa tệp tải dở (.ljruipart)");
+    } catch (err) {
+      showToast(`Không thể xóa tệp tạm: ${String(err)}`, "error");
     }
   }
 
@@ -632,13 +764,25 @@ export default function App() {
   }
 
   async function handlePushSelfUpdate() {
-    if (!selectedPeer || !selectedPeer.online || pushingUpdate) return;
+    if (selectedOnlinePeers.length === 0 || pushingUpdate) return;
     setPushingUpdate(true);
     try {
-      await invoke<string>("push_self_update", { peerId: selectedPeer.device_id });
-      showToast(`Đã gửi bản cập nhật v${appVersion} sang ${selectedPeer.device_name}`);
-    } catch (err) {
-      showToast(`Đẩy cập nhật thất bại: ${String(err)}`, "error");
+      const results = await Promise.allSettled(
+        selectedOnlinePeers.map((peer) =>
+          invoke<string>("push_self_update", { peerId: peer.device_id }),
+        ),
+      );
+      const okCount = results.filter((r) => r.status === "fulfilled").length;
+      if (okCount > 0) {
+        const targetLabel =
+          selectedOnlinePeers.length === 1
+            ? selectedOnlinePeers[0].device_name
+            : `${okCount}/${selectedOnlinePeers.length} máy`;
+        showToast(`Đã gửi bản cập nhật v${appVersion} sang ${targetLabel}`);
+      } else {
+        const firstErr = results[0] as PromiseRejectedResult;
+        showToast(`Đẩy cập nhật thất bại: ${String(firstErr.reason)}`, "error");
+      }
     } finally {
       setPushingUpdate(false);
     }
@@ -692,7 +836,9 @@ export default function App() {
     try {
       const peer = await invoke<PeerInfo>("connect_direct_ip", { ip: trimmed });
       setDirectIp("");
-      setSelectedPeerId(peer.device_id);
+      setSelectedPeerIds((prev) =>
+        prev.includes(peer.device_id) ? prev : [...prev, peer.device_id],
+      );
       showToast(`Đã kết nối tới ${peer.device_name} (${peer.ip})`);
     } catch (err) {
       showToast(`Kết nối IP thất bại: ${String(err)}`, "error");
@@ -923,6 +1069,35 @@ export default function App() {
             </button>
           </div>
 
+          {peers.filter((p) => p.online).length >= 2 && (
+            <div className="mb-2 flex items-center justify-between gap-2 rounded-lg border border-slate-800/80 bg-[#060911]/70 px-2.5 py-1.5 text-[11px]">
+              <span className="font-medium text-cyan-300">
+                Đã chọn {selectedOnlinePeers.length} máy
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setSelectedPeerIds(
+                      peers.filter((p) => p.online).map((p) => p.device_id),
+                    )
+                  }
+                  className="cursor-pointer font-medium text-slate-300 hover:text-cyan-300"
+                >
+                  Chọn tất cả
+                </button>
+                <span className="text-slate-600">•</span>
+                <button
+                  type="button"
+                  onClick={() => setSelectedPeerIds([])}
+                  className="cursor-pointer font-medium text-slate-400 hover:text-rose-300"
+                >
+                  Bỏ chọn
+                </button>
+              </div>
+            </div>
+          )}
+
           <div className="flex-1 space-y-2 overflow-y-auto pr-0.5">
             {peers.length === 0 ? (
               <div className="flex flex-col items-center rounded-xl border border-dashed border-slate-800/90 bg-[#060911]/60 p-5 text-center text-xs text-slate-500">
@@ -938,11 +1113,11 @@ export default function App() {
               </div>
             ) : (
               peers.map((peer) => {
-                const selected = peer.device_id === selectedPeerId;
+                const selected = selectedPeerIds.includes(peer.device_id);
                 return (
                   <div
                     key={peer.device_id}
-                    onClick={() => setSelectedPeerId(peer.device_id)}
+                    onClick={() => togglePeerSelection(peer.device_id)}
                     className={`cursor-pointer rounded-xl border p-3 transition ${
                       selected
                         ? "border-[#00D4FF]/60 bg-cyan-500/10 shadow-[0_0_20px_rgba(0,212,255,0.12)]"
@@ -951,6 +1126,13 @@ export default function App() {
                   >
                     <div className="flex items-start justify-between gap-2">
                       <div className="flex min-w-0 items-center gap-2.5">
+                        <input
+                          type="checkbox"
+                          checked={selected}
+                          onChange={() => {}}
+                          aria-label={`Chọn ${peer.device_name}`}
+                          className="h-3.5 w-3.5 shrink-0 cursor-pointer accent-[#00D4FF]"
+                        />
                         <div className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-slate-800/90 text-cyan-300">
                           <Laptop className="h-4 w-4" />
                           <span
@@ -970,23 +1152,41 @@ export default function App() {
                       </div>
 
                       {!peer.is_trusted && (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleRequestPairing(peer);
-                          }}
-                          className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg bg-[#2563EB] px-2 py-1 text-[11px] font-medium text-white transition hover:bg-blue-500"
-                        >
-                          <Link2 className="h-3 w-3" />
-                          Ghép đôi
-                        </button>
+                        <div className="flex shrink-0 items-center gap-1">
+                          {settings?.strict_tofu && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleTrustPeerDirect(peer);
+                              }}
+                              title="Ghim khóa Ed25519 trực tiếp"
+                              className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-emerald-500/20 px-2 py-1 text-[11px] font-medium text-emerald-300 transition hover:bg-emerald-500/30"
+                            >
+                              <Pin className="h-3 w-3" />
+                              Ghim
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleRequestPairing(peer);
+                            }}
+                            className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-[#2563EB] px-2 py-1 text-[11px] font-medium text-white transition hover:bg-blue-500"
+                          >
+                            <Link2 className="h-3 w-3" />
+                            Ghép đôi
+                          </button>
+                        </div>
                       )}
                     </div>
                     {peer.is_trusted && (
                       <div className="mt-2 inline-flex items-center gap-1 rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
                         <ShieldCheck className="h-3 w-3 shrink-0" />
-                        Tự kết nối • PSK + AES-256-GCM
+                        {settings?.strict_tofu
+                          ? "Tin cậy (Ed25519)"
+                          : "Tự kết nối • PSK + AES-256-GCM"}
                       </div>
                     )}
                   </div>
@@ -1109,12 +1309,15 @@ export default function App() {
                     </div>
                     <div className="flex shrink-0 gap-2">
                       <button
-                        disabled={!selectedPeer?.online}
+                        disabled={selectedOnlinePeers.length === 0}
                         onClick={async () => {
-                          if (!selectedPeer) return;
+                          if (selectedOnlinePeers.length === 0) return;
                           const batch = [...pendingContextPaths];
                           setPendingContextPaths([]);
-                          await triggerSendPaths(selectedPeer.device_id, batch);
+                          await triggerSendPaths(
+                            selectedOnlinePeers.map((p) => p.device_id),
+                            batch,
+                          );
                         }}
                         className="cursor-pointer rounded-lg bg-[#00D4FF] px-3 py-1.5 font-semibold text-slate-950 disabled:opacity-40"
                       >
@@ -1147,9 +1350,11 @@ export default function App() {
                   <h2 className="text-sm font-semibold text-white sm:text-base">
                     {isDragging
                       ? "Thả tệp hoặc thư mục để bắt đầu truyền mã hóa"
-                      : selectedPeer
-                        ? `Kéo-thả tệp hoặc thư mục vào đây để gửi tới ${selectedPeer.device_name}`
-                        : "Chọn thiết bị ở cột trái, sau đó kéo-thả tệp/thư mục vào đây"}
+                      : selectedOnlinePeers.length === 1
+                        ? `Kéo-thả tệp hoặc thư mục vào đây để gửi tới ${selectedOnlinePeers[0].device_name}`
+                        : selectedOnlinePeers.length > 1
+                          ? `Kéo-thả tệp hoặc thư mục vào đây để gửi đồng thời tới ${selectedOnlinePeers.length} máy`
+                          : "Chọn thiết bị ở cột trái, sau đó kéo-thả tệp/thư mục vào đây"}
                   </h2>
                   <p className="mt-0.5 text-xs text-slate-400">
                     4 luồng TCP song song • Smart Bypass LZ4 • Session Rekey mỗi 1 GB • BLAKE3
@@ -1158,7 +1363,7 @@ export default function App() {
                   <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
                     <button
                       onClick={() => pickAndSend(false)}
-                      disabled={!selectedPeer?.online}
+                      disabled={selectedOnlinePeers.length === 0}
                       className="inline-flex cursor-pointer items-center gap-2 rounded-xl bg-gradient-to-r from-[#00D4FF] to-[#2563EB] px-4 py-2 text-xs font-semibold text-slate-950 shadow-lg shadow-cyan-500/15 transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40"
                     >
                       <FileUp className="h-4 w-4" />
@@ -1166,7 +1371,7 @@ export default function App() {
                     </button>
                     <button
                       onClick={() => pickAndSend(true)}
-                      disabled={!selectedPeer?.online}
+                      disabled={selectedOnlinePeers.length === 0}
                       className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-slate-700 bg-slate-800/80 px-4 py-2 text-xs font-medium text-slate-100 transition hover:border-cyan-400/50 hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40"
                     >
                       <FolderUp className="h-4 w-4 text-cyan-300" />
@@ -1174,7 +1379,7 @@ export default function App() {
                     </button>
                     <button
                       onClick={handleSendClipboard}
-                      disabled={!selectedPeer?.online}
+                      disabled={selectedOnlinePeers.length === 0}
                       className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-cyan-500/30 bg-cyan-500/10 px-4 py-2 text-xs font-medium text-cyan-200 transition hover:bg-cyan-500/20 disabled:cursor-not-allowed disabled:opacity-40"
                     >
                       <Clipboard className="h-4 w-4" />
@@ -1198,16 +1403,18 @@ export default function App() {
                       value={quickNoteInput}
                       onChange={(e) => setQuickNoteInput(e.target.value)}
                       placeholder={
-                        selectedPeer?.online
-                          ? `Gửi nhanh ghi chú hoặc link tới ${selectedPeer.device_name}...`
-                          : "Chọn thiết bị online để gửi nhanh ghi chú / link..."
+                        selectedOnlinePeers.length === 1
+                          ? `Gửi nhanh ghi chú hoặc link tới ${selectedOnlinePeers[0].device_name}...`
+                          : selectedOnlinePeers.length > 1
+                            ? `Gửi nhanh ghi chú hoặc link tới ${selectedOnlinePeers.length} máy...`
+                            : "Chọn thiết bị online để gửi nhanh ghi chú / link..."
                       }
-                      disabled={!selectedPeer?.online || sendingNote}
+                      disabled={selectedOnlinePeers.length === 0 || sendingNote}
                       className="min-w-0 flex-1 rounded-lg border border-slate-800 bg-[#060911] px-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-[#00D4FF] focus:outline-none disabled:opacity-50"
                     />
                     <button
                       type="submit"
-                      disabled={!selectedPeer?.online || !quickNoteInput.trim() || sendingNote}
+                      disabled={selectedOnlinePeers.length === 0 || !quickNoteInput.trim() || sendingNote}
                       className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg bg-violet-500/20 px-3 py-1.5 text-xs font-semibold text-violet-200 transition hover:bg-violet-500/30 disabled:cursor-not-allowed disabled:opacity-40"
                     >
                       <Send className="h-3.5 w-3.5" />
@@ -1388,7 +1595,7 @@ export default function App() {
             {activeTab === "clipboard" && (
               <ClipboardView
                 items={clipboardHistory}
-                selectedPeer={selectedPeer}
+                selectedPeers={selectedPeers}
                 onRestore={handleRestoreClipboardItem}
                 onResend={handleResendClipboardItem}
                 onClear={handleClearClipboardHistory}
@@ -1398,10 +1605,12 @@ export default function App() {
             {activeTab === "history" && (
               <HistoryView
                 items={history}
+                incompleteTransfers={incompleteTransfers}
                 onOpenFolder={handleOpenFolder}
                 onOpenFile={handleOpenFile}
                 onOpenUrl={handleOpenExternalUrl}
                 onClearHistory={handleClearHistory}
+                onDiscardIncomplete={handleDiscardIncomplete}
               />
             )}
 
@@ -1412,7 +1621,8 @@ export default function App() {
                 networkFingerprint={license?.network_fingerprint ?? "—"}
                 firewallReady={firewallReady}
                 firewallBusy={firewallBusy}
-                selectedPeer={selectedPeer}
+                selectedPeers={selectedPeers}
+                trustedPeers={trustedPeers}
                 pushingUpdate={pushingUpdate}
                 githubUpdate={githubUpdate}
                 checkingGithubUpdate={checkingGithubUpdate}
@@ -1424,6 +1634,7 @@ export default function App() {
                 onPushSelfUpdate={handlePushSelfUpdate}
                 onEnsureFirewall={handleEnsureFirewall}
                 onUpdateSettings={handleUpdateSettings}
+                onRemoveTrustedPeer={handleRemoveTrustedPeer}
                 onOpenDownloadFolder={handleOpenFolder}
                 onOpenExternalUrl={handleOpenExternalUrl}
               />

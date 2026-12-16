@@ -5,21 +5,27 @@ import {
   CloudDownload,
   Copy,
   ExternalLink,
+  Eye,
+  EyeOff,
   FolderOpen,
   FolderSync,
   Gauge,
   Github,
+  KeyRound,
   Keyboard,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
+  Trash2,
 } from "lucide-react";
 import {
   formatBytes,
+  formatTimestamp,
   type AppSettings,
   type GithubUpdateInfo,
   type GithubUpdateProgress,
   type PeerInfo,
+  type TrustedPeer,
 } from "../types";
 
 interface Props {
@@ -28,7 +34,8 @@ interface Props {
   networkFingerprint: string;
   firewallReady: boolean | null;
   firewallBusy: boolean;
-  selectedPeer: PeerInfo | null;
+  selectedPeers: PeerInfo[];
+  trustedPeers: TrustedPeer[];
   pushingUpdate: boolean;
   githubUpdate: GithubUpdateInfo | null;
   checkingGithubUpdate: boolean;
@@ -40,6 +47,7 @@ interface Props {
   onPushSelfUpdate: () => Promise<void>;
   onEnsureFirewall: () => Promise<void>;
   onUpdateSettings: (next: AppSettings) => Promise<void>;
+  onRemoveTrustedPeer: (deviceId: string) => Promise<void>;
   onOpenDownloadFolder: (path?: string) => void;
   onOpenExternalUrl: (url: string) => void;
 }
@@ -60,7 +68,8 @@ type BoolSettingKey =
   | "sound_notifications"
   | "desktop_notifications"
   | "organize_by_date"
-  | "hot_drop_enabled";
+  | "hot_drop_enabled"
+  | "strict_tofu";
 
 export function SettingsView({
   settings,
@@ -68,7 +77,8 @@ export function SettingsView({
   networkFingerprint,
   firewallReady,
   firewallBusy,
-  selectedPeer,
+  selectedPeers,
+  trustedPeers,
   pushingUpdate,
   githubUpdate,
   checkingGithubUpdate,
@@ -80,11 +90,15 @@ export function SettingsView({
   onPushSelfUpdate,
   onEnsureFirewall,
   onUpdateSettings,
+  onRemoveTrustedPeer,
   onOpenDownloadFolder,
   onOpenExternalUrl,
 }: Props) {
   const [copied, setCopied] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [passphraseInput, setPassphraseInput] = useState(settings.room_passphrase ?? "");
+  const [showPassphrase, setShowPassphrase] = useState(false);
+  const onlineSelectedPeers = selectedPeers.filter((p) => p.online);
 
   async function toggle(key: BoolSettingKey) {
     setSaving(true);
@@ -125,6 +139,16 @@ export function SettingsView({
     await navigator.clipboard.writeText(networkFingerprint);
     setCopied(true);
     setTimeout(() => setCopied(false), 1800);
+  }
+
+  async function applyRoomPassphrase(nextPass: string) {
+    setSaving(true);
+    try {
+      setPassphraseInput(nextPass);
+      await onUpdateSettings({ ...settings, room_passphrase: nextPass });
+    } finally {
+      setSaving(false);
+    }
   }
 
   return (
@@ -406,16 +430,18 @@ export function SettingsView({
           </div>
           <button
             type="button"
-            disabled={!selectedPeer?.online || pushingUpdate}
+            disabled={onlineSelectedPeers.length === 0 || pushingUpdate}
             onClick={onPushSelfUpdate}
             className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#00D4FF] to-[#2563EB] px-4 py-2 text-xs font-semibold text-slate-950 transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${pushingUpdate ? "animate-spin" : ""}`} />
             {pushingUpdate
               ? "Đang đẩy cập nhật..."
-              : selectedPeer?.online
-                ? `Đẩy sang ${selectedPeer.device_name}`
-                : "Đẩy sang máy đang chọn"}
+              : onlineSelectedPeers.length === 1
+                ? `Đẩy sang ${onlineSelectedPeers[0].device_name}`
+                : onlineSelectedPeers.length > 1
+                  ? `Đẩy sang ${onlineSelectedPeers.length} máy`
+                  : "Đẩy sang máy đang chọn"}
           </button>
         </div>
       </div>
@@ -426,11 +452,17 @@ export function SettingsView({
           <Keyboard className="h-4 w-4 text-[#00D4FF]" />
           <h3 className="text-sm font-semibold text-white">Phím tắt toàn cục (Global Hotkeys)</h3>
         </div>
-        <div className="mt-3 grid grid-cols-1 gap-2.5 text-xs sm:grid-cols-2">
+        <div className="mt-3 grid grid-cols-1 gap-2.5 text-xs sm:grid-cols-3">
           <div className="flex items-center justify-between rounded-xl border border-slate-800 bg-[#060911]/85 px-3.5 py-2.5">
             <span className="text-slate-300">Gửi nhanh Clipboard</span>
             <kbd className="rounded-md border border-slate-700 bg-slate-800 px-2 py-0.5 font-mono text-[11px] font-semibold text-cyan-300">
               Ctrl + Shift + D
+            </kbd>
+          </div>
+          <div className="flex items-center justify-between rounded-xl border border-slate-800 bg-[#060911]/85 px-3.5 py-2.5">
+            <span className="text-slate-300">Chụp màn hình &amp; gửi</span>
+            <kbd className="rounded-md border border-slate-700 bg-slate-800 px-2 py-0.5 font-mono text-[11px] font-semibold text-cyan-300">
+              Ctrl + Shift + S
             </kbd>
           </div>
           <div className="flex items-center justify-between rounded-xl border border-slate-800 bg-[#060911]/85 px-3.5 py-2.5">
@@ -537,6 +569,123 @@ export function SettingsView({
             {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
             {copied ? "Đã copy" : "Copy"}
           </button>
+        </div>
+
+        {/* Room Passphrase (Hot PSK isolation) */}
+        <div className="mt-4 rounded-xl border border-slate-800 bg-[#060911]/70 p-3.5">
+          <div className="flex items-center gap-2">
+            <KeyRound className="h-4 w-4 text-[#00D4FF]" />
+            <h4 className="text-xs font-semibold text-white">
+              Mật khẩu phòng mạng (Room Passphrase)
+            </h4>
+          </div>
+          <p className="mt-0.5 text-[11px] text-slate-400">
+            Dẫn xuất khóa PSK 256-bit riêng qua BLAKE3, áp dụng nóng ngay lập tức để cô lập nhóm máy
+            trong công ty / Wi-Fi công cộng. Để trống để dùng phòng mặc định.
+          </p>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void applyRoomPassphrase(passphraseInput);
+            }}
+            className="mt-2.5 flex flex-wrap items-center gap-2"
+          >
+            <div className="relative min-w-[200px] flex-1">
+              <input
+                type={showPassphrase ? "text" : "password"}
+                value={passphraseInput}
+                onChange={(e) => setPassphraseInput(e.target.value)}
+                placeholder="Để trống = phòng mặc định..."
+                className="w-full rounded-lg border border-slate-700/80 bg-[#060911] py-2 pr-9 pl-3 text-xs text-slate-100 placeholder:text-slate-500 focus:border-[#00D4FF] focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => setShowPassphrase((v) => !v)}
+                className="absolute top-1/2 right-2.5 -translate-y-1/2 cursor-pointer text-slate-400 hover:text-white"
+              >
+                {showPassphrase ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+              </button>
+            </div>
+            <button
+              type="submit"
+              disabled={saving || passphraseInput === settings.room_passphrase}
+              className="cursor-pointer rounded-lg bg-gradient-to-r from-[#00D4FF] to-[#2563EB] px-3.5 py-2 text-xs font-semibold text-slate-950 transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              Áp dụng nóng
+            </button>
+            {settings.room_passphrase && (
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => void applyRoomPassphrase("")}
+                className="cursor-pointer rounded-lg bg-slate-800 px-3 py-2 text-xs font-medium text-slate-300 hover:bg-slate-700"
+              >
+                Về mặc định
+              </button>
+            )}
+          </form>
+        </div>
+
+        {/* Strict TOFU Mode & Pinned Ed25519 Keys */}
+        <div className="mt-4 rounded-xl border border-slate-800 bg-[#060911]/70 p-3.5">
+          <div className="flex items-center justify-between gap-4">
+            <div>
+              <h4 className="text-xs font-semibold text-white">
+                Chế độ Strict TOFU (Chỉ tự nhận từ Thiết bị đã ghim khóa Ed25519)
+              </h4>
+              <p className="mt-0.5 text-[11px] text-slate-400">
+                Khi bật, chỉ những máy có trong danh sách tin cậy bên dưới mới được tự động nhận tệp;
+                máy lạ cần ghim khóa 1 chạm hoặc ghép đôi PIN 6 số.
+              </p>
+            </div>
+            <SwitchButton
+              checked={settings.strict_tofu}
+              disabled={saving}
+              onChange={() => toggle("strict_tofu")}
+            />
+          </div>
+
+          <div className="mt-3 border-t border-slate-800/80 pt-3">
+            <p className="mb-2 text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
+              Thiết bị tin cậy đã ghim khóa Ed25519 ({trustedPeers.length})
+            </p>
+            {trustedPeers.length === 0 ? (
+              <p className="text-[11px] text-slate-500">
+                Chưa ghim thiết bị nào. Bạn có thể bấm "Ghim" hoặc "Ghép đôi" trên thẻ thiết bị ở
+                Sidebar.
+              </p>
+            ) : (
+              <div className="space-y-1.5">
+                {trustedPeers.map((tp) => (
+                  <div
+                    key={tp.device_id}
+                    className="flex items-center justify-between gap-2 rounded-lg border border-slate-800/90 bg-[#060911] px-3 py-2 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <p className="truncate font-semibold text-white">
+                        {tp.device_name}{" "}
+                        <span className="font-mono text-[10px] text-cyan-300">
+                          ({tp.device_id})
+                        </span>
+                      </p>
+                      <p className="truncate font-mono text-[10px] text-slate-500">
+                        Ed25519: {tp.identity_pubkey_hex.slice(0, 24)}… • Ghim lúc{" "}
+                        {formatTimestamp(tp.paired_at)}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void onRemoveTrustedPeer(tp.device_id)}
+                      className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg bg-rose-500/12 px-2.5 py-1 text-[11px] font-medium text-rose-300 hover:bg-rose-500/22"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                      Xóa khóa
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
       </div>
 

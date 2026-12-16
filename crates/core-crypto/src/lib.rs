@@ -100,6 +100,19 @@ pub fn network_psk_fingerprint(psk: &[u8; 32]) -> String {
     hex::encode(&hash[..6]).to_uppercase()
 }
 
+/// Derives an isolated 256-bit room PSK from an optional room passphrase via BLAKE3.
+/// Empty/whitespace passphrases return the default `EMBEDDED_NETWORK_PSK`.
+pub fn derive_room_psk(passphrase: &str) -> [u8; 32] {
+    let trimmed = passphrase.trim();
+    if trimmed.is_empty() {
+        return EMBEDDED_NETWORK_PSK;
+    }
+    let mut hasher = blake3::Hasher::new_derive_key("ljruidrop-v1-room-passphrase-psk");
+    hasher.update(&EMBEDDED_NETWORK_PSK);
+    hasher.update(trimmed.as_bytes());
+    *hasher.finalize().as_bytes()
+}
+
 /// Computes lowercase hex SHA-256 digest for an in-memory byte slice.
 pub fn sha256_hex(data: &[u8]) -> String {
     use sha2::{Digest, Sha256};
@@ -124,4 +137,23 @@ pub fn sha256_file_hex(path: &Path) -> std::io::Result<String> {
         hasher.update(&buf[..n]);
     }
     Ok(hex::encode(hasher.finalize()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn derive_room_psk_defaults_when_empty_and_isolates_passphrase() {
+        assert_eq!(derive_room_psk(""), EMBEDDED_NETWORK_PSK);
+        assert_eq!(derive_room_psk("   "), EMBEDDED_NETWORK_PSK);
+
+        let room_a = derive_room_psk("studio-alpha");
+        let room_a_trimmed = derive_room_psk("  studio-alpha  ");
+        let room_b = derive_room_psk("studio-beta");
+
+        assert_eq!(room_a, room_a_trimmed);
+        assert_ne!(room_a, EMBEDDED_NETWORK_PSK);
+        assert_ne!(room_a, room_b);
+    }
 }

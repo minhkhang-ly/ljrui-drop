@@ -1,5 +1,5 @@
 use crate::discovery::{now_unix, spawn_discovery, PeerInfo, PeerRegistry, RecentPeersStore};
-use crate::pairing::TrustedPeerStore;
+use crate::pairing::{TrustedPeer, TrustedPeerStore};
 use crate::protocol::{
     should_bypass_lz4, ChunkFrame, EncryptedStream, FileOffer, Frame, WireMessage, CHUNK_SIZE,
     MAX_CLIPBOARD_BYTES, MAX_PARALLEL_STREAMS, PARALLEL_THRESHOLD,
@@ -234,9 +234,28 @@ impl EngineConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ResumeMeta {
+    #[serde(default)]
+    file_name: String,
     file_size: u64,
     chunk_size: u32,
     completed_chunks: Vec<u32>,
+    #[serde(default)]
+    chunk_blake3: HashMap<u32, String>,
+    #[serde(default)]
+    updated_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IncompleteTransferInfo {
+    pub checkpoint_path: String,
+    pub part_path: String,
+    pub file_name: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub completed_chunks: usize,
+    pub total_chunks: u32,
+    pub percent: f64,
+    pub updated_at: u64,
 }
 
 struct SpeedTracker {
@@ -316,12 +335,15 @@ impl SpeedTracker {
 }
 
 struct FileReceiveTarget {
+    file_name: String,
     rel_path: PathBuf,
     part_path: PathBuf,
     meta_path: PathBuf,
+    legacy_meta_path: PathBuf,
     size: u64,
     total_chunks: u32,
     received_chunks: HashSet<u32>,
+    chunk_blake3: HashMap<u32, String>,
 }
 
 struct ReceiveSessionInner {
@@ -445,8 +467,8 @@ struct EngineInner {
     device_name: String,
     app_data_dir: PathBuf,
     identity: DeviceIdentity,
-    psk: [u8; 32],
-    auto_trust_psk_peers: bool,
+    psk: Arc<RwLock<[u8; 32]>>,
+    auto_trust_psk_peers: Arc<AtomicBool>,
     trusted: TrustedPeerStore,
     peers: PeerRegistry,
     recent_peers: RecentPeersStore,
@@ -480,7 +502,9 @@ impl TransferEngine {
 
         let trusted_path = config.app_data_dir.join("trusted_peers.json");
         let trusted = TrustedPeerStore::load(&trusted_path);
-        let peers = PeerRegistry::new(trusted.clone(), config.auto_trust_psk_peers);
+        let auto_trust_psk_peers = Arc::new(AtomicBool::new(config.auto_trust_psk_peers));
+        let psk = Arc::new(RwLock::new(config.psk));
+        let peers = PeerRegistry::new(trusted.clone(), auto_trust_psk_peers.clone());
         let recent_peers = RecentPeersStore::load(&config.app_data_dir.join("recent_peers.json"));
         let rescan_notify = Arc::new(Notify::new());
 
@@ -497,8 +521,8 @@ impl TransferEngine {
                 device_name: config.device_name.clone(),
                 app_data_dir: config.app_data_dir.clone(),
                 identity: identity.clone(),
-                psk: config.psk,
-                auto_trust_psk_peers: config.auto_trust_psk_peers,
+                psk: psk.clone(),
+                auto_trust_psk_peers,
                 trusted,
                 peers: peers.clone(),
                 recent_peers: recent_peers.clone(),
@@ -542,7 +566,7 @@ impl TransferEngine {
                 actual_tcp_port,
                 config.device_name,
                 identity,
-                config.psk,
+                psk,
                 peers,
                 recent_peers,
                 rescan_notify,
@@ -654,9 +678,10 @@ impl TransferEngine {
                 ))
             })??;
 
+        let current_psk = self.current_psk();
         let mut conn = tokio::time::timeout(
             Duration::from_secs(4),
-            EncryptedStream::connect_and_handshake(stream, &self.inner.identity, &self.inner.psk),
+            EncryptedStream::connect_and_handshake(stream, &self.inner.identity, &current_psk),
         )
         .await
         .map_err(|_| TransferError::Protocol("Hết thời gian bắt tay bảo mật PSK".to_string()))??;
@@ -695,7 +720,7 @@ impl TransferEngine {
         }
 
         let pubkey_hex = hex::encode(conn.peer_pubkey);
-        let is_trusted = self.inner.auto_trust_psk_peers
+        let is_trusted = self.inner.auto_trust_psk_peers.load(Ordering::Relaxed)
             || self.inner.trusted.is_trusted(&device_id, &pubkey_hex);
         let peer = PeerInfo {
             device_id,
@@ -750,6 +775,180 @@ impl TransferEngine {
 
     pub fn is_peer_trusted(&self, device_id: &str) -> bool {
         self.inner.trusted.is_device_id_trusted(device_id)
+    }
+
+    pub fn current_psk(&self) -> [u8; 32] {
+        *self.inner.psk.read().unwrap()
+    }
+
+    pub fn set_psk(&self, new_psk: [u8; 32]) {
+        *self.inner.psk.write().unwrap() = new_psk;
+        self.inner.peers.clear();
+        let _ = self.inner.events.send(TransferEvent::PeersUpdated(Vec::new()));
+        self.trigger_rescan();
+    }
+
+    pub fn set_auto_trust_psk_peers(&self, enabled: bool) {
+        self.inner
+            .auto_trust_psk_peers
+            .store(enabled, Ordering::Relaxed);
+        let _ = self
+            .inner
+            .events
+            .send(TransferEvent::PeersUpdated(self.inner.peers.list()));
+    }
+
+    pub fn list_trusted_peers(&self) -> Vec<TrustedPeer> {
+        let mut list = self.inner.trusted.list();
+        list.sort_by(|a, b| b.paired_at.cmp(&a.paired_at));
+        list
+    }
+
+    pub fn trust_peer_direct(&self, peer_id: &str) -> Result<(), TransferError> {
+        let peer = self
+            .inner
+            .peers
+            .get(peer_id)
+            .ok_or_else(|| TransferError::PeerNotFound(peer_id.to_string()))?;
+        self.inner.trusted.trust_peer(
+            peer.device_id,
+            peer.device_name,
+            peer.identity_pubkey_hex,
+        );
+        let _ = self
+            .inner
+            .events
+            .send(TransferEvent::PeersUpdated(self.inner.peers.list()));
+        Ok(())
+    }
+
+    pub fn remove_trusted_peer(&self, device_id: &str) {
+        self.inner.trusted.remove_peer(device_id);
+        let _ = self
+            .inner
+            .events
+            .send(TransferEvent::PeersUpdated(self.inner.peers.list()));
+    }
+
+    pub fn list_incomplete_transfers(&self) -> Vec<IncompleteTransferInfo> {
+        let download_dir = self.download_dir();
+        if !download_dir.exists() {
+            return Vec::new();
+        }
+        let mut results = Vec::new();
+        for entry in WalkDir::new(&download_dir).follow_links(false).into_iter().flatten() {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path();
+            let path_str = path.to_string_lossy().to_string();
+            let prefix = if let Some(p) = path_str.strip_suffix(".ljruipart") {
+                p
+            } else if let Some(p) = path_str.strip_suffix(".ljruidrop.meta") {
+                p
+            } else {
+                continue;
+            };
+            let Ok(raw) = fs::read_to_string(path) else {
+                continue;
+            };
+            let Ok(meta) = serde_json::from_str::<ResumeMeta>(&raw) else {
+                continue;
+            };
+            if meta.chunk_size == 0 {
+                continue;
+            }
+            let part_path = PathBuf::from(format!("{}.ljruidrop.part", prefix));
+            let total_chunks = if meta.file_size == 0 {
+                0
+            } else {
+                meta.file_size.div_ceil(meta.chunk_size as u64) as u32
+            };
+            let mut seen = HashSet::new();
+            let mut downloaded_bytes = 0u64;
+            for &ci in &meta.completed_chunks {
+                if ci < total_chunks && seen.insert(ci) {
+                    downloaded_bytes += chunk_byte_len(meta.file_size, ci, meta.chunk_size) as u64;
+                }
+            }
+            downloaded_bytes = downloaded_bytes.min(meta.file_size);
+            let percent = if meta.file_size == 0 {
+                100.0
+            } else {
+                ((downloaded_bytes as f64 / meta.file_size as f64) * 100.0).min(100.0)
+            };
+            let file_name = if !meta.file_name.trim().is_empty() {
+                meta.file_name
+            } else {
+                Path::new(prefix)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("file.part")
+                    .to_string()
+            };
+            let updated_at = if meta.updated_at > 0 {
+                meta.updated_at
+            } else {
+                entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0)
+            };
+            results.push(IncompleteTransferInfo {
+                checkpoint_path: path_str,
+                part_path: part_path.to_string_lossy().to_string(),
+                file_name,
+                downloaded_bytes,
+                total_bytes: meta.file_size,
+                completed_chunks: seen.len(),
+                total_chunks,
+                percent,
+                updated_at,
+            });
+        }
+        results.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        results
+    }
+
+    pub fn discard_incomplete_transfer(&self, checkpoint_path: &Path) -> Result<(), TransferError> {
+        let name = checkpoint_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if !(name.ends_with(".ljruipart") || name.ends_with(".ljruidrop.meta")) {
+            return Err(TransferError::InvalidPath(
+                "Đường dẫn checkpoint không hợp lệ".to_string(),
+            ));
+        }
+        let dl_canon = fs::canonicalize(self.download_dir())?;
+        let cp_parent = checkpoint_path
+            .parent()
+            .ok_or_else(|| TransferError::InvalidPath("Thiếu thư mục cha".to_string()))?;
+        let cp_parent_canon = fs::canonicalize(cp_parent)?;
+        if !cp_parent_canon.starts_with(&dl_canon) {
+            return Err(TransferError::InvalidPath(
+                "Checkpoint nằm ngoài thư mục tải về".to_string(),
+            ));
+        }
+
+        let cp_str = checkpoint_path.to_string_lossy();
+        let prefix = cp_str
+            .strip_suffix(".ljruipart")
+            .or_else(|| cp_str.strip_suffix(".ljruidrop.meta"))
+            .unwrap_or(&cp_str);
+        let part_path = PathBuf::from(format!("{}.ljruidrop.part", prefix));
+        let new_meta = PathBuf::from(format!("{}.ljruipart", prefix));
+        let legacy_meta = PathBuf::from(format!("{}.ljruidrop.meta", prefix));
+
+        for p in [&new_meta, &legacy_meta, &part_path] {
+            if p.exists() {
+                fs::remove_file(p)?;
+            }
+        }
+        Ok(())
     }
 
     pub async fn respond_to_offer(&self, transfer_id: &str, accept: bool) -> bool {
@@ -809,8 +1008,9 @@ impl TransferEngine {
     async fn connect_to_peer(&self, peer: &PeerInfo) -> Result<EncryptedStream, TransferError> {
         let addr = format!("{}:{}", peer.ip, peer.tcp_port);
         let stream = TcpStream::connect(&addr).await?;
+        let current_psk = self.current_psk();
         let enc =
-            EncryptedStream::connect_and_handshake(stream, &self.inner.identity, &self.inner.psk)
+            EncryptedStream::connect_and_handshake(stream, &self.inner.identity, &current_psk)
                 .await?;
         if hex::encode(enc.peer_pubkey) != peer.identity_pubkey_hex.to_lowercase() {
             return Err(TransferError::Protocol(
@@ -1588,10 +1788,11 @@ impl TransferEngine {
         stream: TcpStream,
         remote_addr: SocketAddr,
     ) -> Result<(), TransferError> {
+        let current_psk = self.current_psk();
         let mut conn = match EncryptedStream::accept_and_handshake(
             stream,
             &self.inner.identity,
-            &self.inner.psk,
+            &current_psk,
         )
         .await
         {
@@ -1634,7 +1835,7 @@ impl TransferEngine {
 
                 if device_id != self.device_id() {
                     let pubkey_hex = hex::encode(conn.peer_pubkey);
-                    let is_trusted = self.inner.auto_trust_psk_peers
+                    let is_trusted = self.inner.auto_trust_psk_peers.load(Ordering::Relaxed)
                         || self.inner.trusted.is_trusted(&device_id, &pubkey_hex);
                     self.inner.recent_peers.record(remote_addr.ip());
                     self.register_direct_peer(PeerInfo {
@@ -1931,7 +2132,7 @@ impl TransferEngine {
         }
 
         let verified_hex = hex::encode(conn.peer_pubkey);
-        let is_trusted = self.inner.auto_trust_psk_peers
+        let is_trusted = self.inner.auto_trust_psk_peers.load(Ordering::Relaxed)
             || self
                 .inner
                 .trusted
@@ -2011,23 +2212,35 @@ impl TransferEngine {
                     fs::create_dir_all(parent)?;
                 }
                 let part_path = PathBuf::from(format!("{}.ljruidrop.part", base_target.display()));
-                let meta_path = PathBuf::from(format!("{}.ljruidrop.meta", base_target.display()));
+                let meta_path = PathBuf::from(format!("{}.ljruipart", base_target.display()));
+                let legacy_meta_path =
+                    PathBuf::from(format!("{}.ljruidrop.meta", base_target.display()));
 
-                let mut received_chunks = HashSet::new();
-                if part_path.exists() && meta_path.exists() {
-                    if let Ok(meta_str) = fs::read_to_string(&meta_path) {
-                        if let Ok(meta) = serde_json::from_str::<ResumeMeta>(&meta_str) {
-                            if meta.file_size == f.size && meta.chunk_size == chunk_size {
-                                for ci in meta.completed_chunks {
-                                    if ci < f.total_chunks {
-                                        received_chunks.insert(ci);
-                                        already_bytes +=
-                                            chunk_byte_len(f.size, ci, chunk_size) as u64;
-                                    }
-                                }
-                            }
-                        }
-                    }
+                let (received_chunks, chunk_blake3) = if part_path.exists()
+                    && (meta_path.exists() || legacy_meta_path.exists())
+                {
+                    let part_c = part_path.clone();
+                    let meta_c = meta_path.clone();
+                    let legacy_c = legacy_meta_path.clone();
+                    let expected_size = f.size;
+                    let total_chunks = f.total_chunks;
+                    tokio::task::spawn_blocking(move || {
+                        verify_resume_checkpoint(
+                            &part_c,
+                            &meta_c,
+                            &legacy_c,
+                            expected_size,
+                            chunk_size,
+                            total_chunks,
+                        )
+                    })
+                    .await
+                    .map_err(|e| TransferError::Protocol(e.to_string()))?
+                } else {
+                    (HashSet::new(), HashMap::new())
+                };
+                for &ci in &received_chunks {
+                    already_bytes += chunk_byte_len(f.size, ci, chunk_size) as u64;
                 }
 
                 // Pre-allocate .part file on disk so parallel chunk offsets can be written safely
@@ -2052,12 +2265,15 @@ impl TransferEngine {
                 completed_reply.push(done_vec);
 
                 targets.push(FileReceiveTarget {
+                    file_name: f.relative_path.clone(),
                     rel_path: rel,
                     part_path,
                     meta_path,
+                    legacy_meta_path,
                     size: f.size,
                     total_chunks: f.total_chunks,
                     received_chunks,
+                    chunk_blake3,
                 });
             }
         }
@@ -2368,6 +2584,7 @@ impl TransferEngine {
         let ci = chunk.chunk_index;
         let raw = chunk.into_verified_raw()?;
         let raw_len = raw.len() as u64;
+        let chunk_hash_hex = hex::encode(core_crypto::blake3_hash(&raw));
         let offset = ci as u64 * session.chunk_size as u64;
 
         if session.is_clipboard {
@@ -2415,13 +2632,20 @@ impl TransferEngine {
         let inserted = {
             let target = &mut inner.files[fi];
             if target.received_chunks.insert(ci) {
+                target.chunk_blake3.insert(ci, chunk_hash_hex);
+                let mut completed_sorted: Vec<u32> =
+                    target.received_chunks.iter().copied().collect();
+                completed_sorted.sort_unstable();
                 let meta = ResumeMeta {
+                    file_name: target.file_name.clone(),
                     file_size: target.size,
                     chunk_size: session.chunk_size,
-                    completed_chunks: target.received_chunks.iter().copied().collect(),
+                    completed_chunks: completed_sorted,
+                    chunk_blake3: target.chunk_blake3.clone(),
+                    updated_at: now_unix(),
                 };
                 if let Ok(json) = serde_json::to_string(&meta) {
-                    let _ = fs::write(&target.meta_path, json);
+                    write_checkpoint_atomic(&target.meta_path, json.as_bytes());
                 }
                 true
             } else {
@@ -2487,6 +2711,7 @@ impl TransferEngine {
                 .first()
                 .ok_or_else(|| TransferError::Protocol("missing app update target".to_string()))?;
             let _ = fs::remove_file(&target.meta_path);
+            let _ = fs::remove_file(&target.legacy_meta_path);
             let expected = session
                 .update_sha256
                 .as_deref()
@@ -2526,6 +2751,7 @@ impl TransferEngine {
         let mut saved_paths = Vec::with_capacity(inner.files.len());
         for target in &inner.files {
             let _ = fs::remove_file(&target.meta_path);
+            let _ = fs::remove_file(&target.legacy_meta_path);
             let final_path = unique_dest_path(&session.download_dir, &target.rel_path);
             if let Some(parent) = final_path.parent() {
                 fs::create_dir_all(parent)?;
@@ -2538,7 +2764,7 @@ impl TransferEngine {
     }
 }
 
-/// Removes `.ljruidrop.part` and `.ljruidrop.meta` files older than `max_age_days`.
+/// Removes `.ljruidrop.part`, `.ljruipart`, and `.ljruidrop.meta` files older than `max_age_days`.
 pub fn cleanup_stale_part_files(download_dir: &Path, max_age_days: u64) -> usize {
     if !download_dir.exists() {
         return 0;
@@ -2551,7 +2777,10 @@ pub fn cleanup_stale_part_files(download_dir: &Path, max_age_days: u64) -> usize
             continue;
         }
         let name = entry.file_name().to_string_lossy();
-        if !name.ends_with(".ljruidrop.part") && !name.ends_with(".ljruidrop.meta") {
+        if !name.ends_with(".ljruidrop.part")
+            && !name.ends_with(".ljruipart")
+            && !name.ends_with(".ljruidrop.meta")
+        {
             continue;
         }
         let is_stale = entry
@@ -2608,6 +2837,79 @@ fn compute_total_chunks(size: u64, chunk_size: u32) -> u32 {
     } else {
         size.div_ceil(chunk_size as u64) as u32
     }
+}
+
+fn write_checkpoint_atomic(meta_path: &Path, data: &[u8]) {
+    let tmp_path = PathBuf::from(format!("{}.tmp", meta_path.display()));
+    if fs::write(&tmp_path, data).is_ok() {
+        if fs::rename(&tmp_path, meta_path).is_err() {
+            let _ = fs::remove_file(&tmp_path);
+            let _ = fs::write(meta_path, data);
+        }
+    } else {
+        let _ = fs::write(meta_path, data);
+    }
+}
+
+fn verify_resume_checkpoint(
+    part_path: &Path,
+    meta_path: &Path,
+    legacy_meta_path: &Path,
+    expected_size: u64,
+    chunk_size: u32,
+    total_chunks: u32,
+) -> (HashSet<u32>, HashMap<u32, String>) {
+    let meta_str = fs::read_to_string(meta_path)
+        .or_else(|_| fs::read_to_string(legacy_meta_path))
+        .ok();
+    let Some(meta_str) = meta_str else {
+        return (HashSet::new(), HashMap::new());
+    };
+    let Ok(meta) = serde_json::from_str::<ResumeMeta>(&meta_str) else {
+        return (HashSet::new(), HashMap::new());
+    };
+    if meta.file_size != expected_size || meta.chunk_size != chunk_size || chunk_size == 0 {
+        return (HashSet::new(), HashMap::new());
+    }
+
+    let Ok(mut part_file) = File::open(part_path) else {
+        return (HashSet::new(), HashMap::new());
+    };
+    let Ok(part_meta) = part_file.metadata() else {
+        return (HashSet::new(), HashMap::new());
+    };
+    let part_len = part_meta.len();
+
+    let mut verified_chunks = HashSet::new();
+    let mut verified_hashes = HashMap::new();
+    let mut buf = vec![0u8; chunk_size as usize];
+
+    for ci in meta.completed_chunks {
+        if ci >= total_chunks {
+            continue;
+        }
+        let Some(expected_hex) = meta.chunk_blake3.get(&ci) else {
+            continue;
+        };
+        let len = chunk_byte_len(expected_size, ci, chunk_size);
+        let offset = ci as u64 * chunk_size as u64;
+        if offset + len as u64 > part_len {
+            continue;
+        }
+        if part_file.seek(SeekFrom::Start(offset)).is_err() {
+            continue;
+        }
+        if part_file.read_exact(&mut buf[..len]).is_err() {
+            continue;
+        }
+        let actual_hex = hex::encode(core_crypto::blake3_hash(&buf[..len]));
+        if actual_hex.eq_ignore_ascii_case(expected_hex) {
+            verified_chunks.insert(ci);
+            verified_hashes.insert(ci, actual_hex);
+        }
+    }
+
+    (verified_chunks, verified_hashes)
 }
 
 fn chunk_byte_len(file_size: u64, chunk_index: u32, chunk_size: u32) -> usize {
@@ -3255,5 +3557,139 @@ mod tests {
         assert_eq!(eng.security_shield_stats().total_blocked, 1);
 
         eng.shutdown();
+    }
+
+    #[tokio::test]
+    async fn verified_resume_checkpoint_recovers_good_chunks_and_retransfers_corrupted() {
+        let dir_a = tempdir().unwrap();
+        let dir_b = tempdir().unwrap();
+
+        let mut cfg_a = EngineConfig::new(
+            "PC-Sender".to_string(),
+            dir_a.path().join("data"),
+            dir_a.path().join("downloads"),
+        );
+        cfg_a.tcp_port = 0;
+        cfg_a.enable_discovery = false;
+
+        let mut cfg_b = EngineConfig::new(
+            "PC-Receiver".to_string(),
+            dir_b.path().join("data"),
+            dir_b.path().join("downloads"),
+        );
+        cfg_b.tcp_port = 0;
+        cfg_b.enable_discovery = false;
+
+        let eng_a = TransferEngine::start(cfg_a).await.unwrap();
+        let eng_b = TransferEngine::start(cfg_b).await.unwrap();
+        eng_a
+            .connect_direct_ip(&format!("127.0.0.1:{}", eng_b.tcp_port()))
+            .await
+            .unwrap();
+
+        // 5 MB file -> 2 chunks (4 MB + 1 MB)
+        let payload: Vec<u8> = (0..(5 * 1024 * 1024)).map(|i| (i % 251) as u8).collect();
+        let src_file = dir_a.path().join("huge_resume.bin");
+        fs::write(&src_file, &payload).unwrap();
+
+        // Seed partial download on receiver: chunk 0 valid, chunk 1 corrupted
+        let part_path = eng_b.download_dir().join("huge_resume.bin.ljruidrop.part");
+        let cp_path = eng_b.download_dir().join("huge_resume.bin.ljruipart");
+        let mut part_bytes = vec![0xAAu8; payload.len()];
+        part_bytes[..CHUNK_SIZE].copy_from_slice(&payload[..CHUNK_SIZE]);
+        fs::write(&part_path, &part_bytes).unwrap();
+
+        let mut hashes = HashMap::new();
+        hashes.insert(0, hex::encode(core_crypto::blake3_hash(&payload[..CHUNK_SIZE])));
+        hashes.insert(1, hex::encode(core_crypto::blake3_hash(&payload[CHUNK_SIZE..])));
+
+        let fake_meta = ResumeMeta {
+            file_name: "huge_resume.bin".to_string(),
+            file_size: payload.len() as u64,
+            chunk_size: CHUNK_SIZE as u32,
+            completed_chunks: vec![0, 1],
+            chunk_blake3: hashes,
+            updated_at: now_unix(),
+        };
+        fs::write(&cp_path, serde_json::to_string(&fake_meta).unwrap()).unwrap();
+
+        let incomplete = eng_b.list_incomplete_transfers();
+        assert_eq!(incomplete.len(), 1);
+        assert_eq!(incomplete[0].file_name, "huge_resume.bin");
+
+        // Resume transfer: chunk 0 is kept, chunk 1 fails BLAKE3 verification on disk and is re-sent
+        eng_a
+            .send_paths(&eng_b.device_id(), vec![src_file])
+            .await
+            .expect("resume transfer should repair corrupted chunk 1");
+
+        let final_file = eng_b.download_dir().join("huge_resume.bin");
+        assert_eq!(
+            core_crypto::blake3_hash(&fs::read(&final_file).unwrap()),
+            core_crypto::blake3_hash(&payload)
+        );
+        assert!(eng_b.list_incomplete_transfers().is_empty());
+
+        // Also test discard_incomplete_transfer deletes both .ljruipart and .ljruidrop.part
+        fs::write(&part_path, b"part").unwrap();
+        fs::write(&cp_path, serde_json::to_string(&fake_meta).unwrap()).unwrap();
+        eng_b.discard_incomplete_transfer(&cp_path).unwrap();
+        assert!(!part_path.exists());
+        assert!(!cp_path.exists());
+
+        eng_a.shutdown();
+        eng_b.shutdown();
+    }
+
+    #[tokio::test]
+    async fn hot_psk_swap_and_strict_tofu_pinning() {
+        let dir_a = tempdir().unwrap();
+        let dir_b = tempdir().unwrap();
+
+        let mut cfg_a = EngineConfig::new(
+            "Room-A".to_string(),
+            dir_a.path().join("data"),
+            dir_a.path().join("downloads"),
+        );
+        cfg_a.tcp_port = 0;
+        cfg_a.enable_discovery = false;
+
+        let mut cfg_b = EngineConfig::new(
+            "Room-B".to_string(),
+            dir_b.path().join("data"),
+            dir_b.path().join("downloads"),
+        );
+        cfg_b.tcp_port = 0;
+        cfg_b.enable_discovery = false;
+
+        let eng_a = TransferEngine::start(cfg_a).await.unwrap();
+        let eng_b = TransferEngine::start(cfg_b).await.unwrap();
+
+        // Switch engine B to an isolated room passphrase
+        eng_b.set_psk(core_crypto::derive_room_psk("secret-room-42"));
+        assert!(eng_a
+            .connect_direct_ip(&format!("127.0.0.1:{}", eng_b.tcp_port()))
+            .await
+            .is_err());
+
+        // Switch engine A to matching passphrase -> connects immediately
+        eng_a.set_psk(core_crypto::derive_room_psk("secret-room-42"));
+        let peer_b = eng_a
+            .connect_direct_ip(&format!("127.0.0.1:{}", eng_b.tcp_port()))
+            .await
+            .expect("matching room passphrase connects");
+        assert!(peer_b.is_trusted);
+
+        // Enable Strict TOFU -> unpinned peer becomes untrusted until pinned directly
+        eng_a.set_auto_trust_psk_peers(false);
+        assert!(!eng_a.list_peers()[0].is_trusted);
+        eng_a.trust_peer_direct(&peer_b.device_id).unwrap();
+        assert!(eng_a.list_peers()[0].is_trusted);
+        assert_eq!(eng_a.list_trusted_peers().len(), 1);
+        eng_a.remove_trusted_peer(&peer_b.device_id);
+        assert!(!eng_a.list_peers()[0].is_trusted);
+
+        eng_a.shutdown();
+        eng_b.shutdown();
     }
 }

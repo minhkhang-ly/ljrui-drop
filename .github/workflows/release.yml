@@ -1,0 +1,61 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Build Tauri NSIS installer
+        run: npx tauri build --bundles nsis
+
+      - name: Package release artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release | Out-Null
+          Copy-Item -Path "target\release\ljruidrop.exe" -Destination "release\ljruidrop.exe" -Force
+          $hash = (Get-FileHash -Path "release\ljruidrop.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  ljruidrop.exe" | Set-Content -Path "release\ljruidrop.exe.sha256" -Encoding ascii -NoNewline
+          $setup = Get-ChildItem -Path "target\release\bundle\nsis\*-setup.exe" | Select-Object -First 1
+          if (-not $setup) { throw "NSIS setup installer not found" }
+          Copy-Item -Path $setup.FullName -Destination "release\LjruiDrop-Setup.exe" -Force
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release/ljruidrop.exe
+            release/ljruidrop.exe.sha256
+            release/LjruiDrop-Setup.exe

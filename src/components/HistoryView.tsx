@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { startDrag } from "@crabnebula/tauri-plugin-drag";
 import {
   ArrowDownLeft,
   ArrowUpRight,
@@ -9,6 +10,8 @@ import {
   Copy,
   ExternalLink,
   FolderOpen,
+  GripVertical,
+  HardDriveDownload,
   MessageSquareText,
   Search,
   Trash2,
@@ -17,18 +20,23 @@ import {
   extractFirstHttpUrl,
   formatBytes,
   formatTimestamp,
+  type IncompleteTransferInfo,
   type TransferHistoryItem,
 } from "../types";
 
 interface Props {
   items: TransferHistoryItem[];
+  incompleteTransfers: IncompleteTransferInfo[];
   onOpenFolder: (path?: string) => void;
   onOpenFile: (path: string) => void;
   onOpenUrl: (url: string) => void;
   onClearHistory: () => Promise<void>;
+  onDiscardIncomplete: (checkpointPath: string) => Promise<void>;
 }
 
 const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif)$/i;
+const FALLBACK_DRAG_ICON =
+  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
 
 function ImageThumbnail({ path }: { path: string }) {
   const [src, setSrc] = useState<string | null>(null);
@@ -57,14 +65,48 @@ function ImageThumbnail({ path }: { path: string }) {
 
 export function HistoryView({
   items,
+  incompleteTransfers,
   onOpenFolder,
   onOpenFile,
   onOpenUrl,
   onClearHistory,
+  onDiscardIncomplete,
 }: Props) {
   const [query, setQuery] = useState("");
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [clearing, setClearing] = useState(false);
+  const [discardingPath, setDiscardingPath] = useState<string | null>(null);
+
+  function handleDragMouseDown(e: React.MouseEvent, paths: string[]) {
+    if (e.button !== 0 || paths.length === 0) return;
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let triggered = false;
+
+    const onMove = (ev: MouseEvent) => {
+      if (triggered) return;
+      const dx = ev.clientX - startX;
+      const dy = ev.clientY - startY;
+      if (Math.hypot(dx, dy) >= 5) {
+        triggered = true;
+        cleanup();
+        const iconPath = paths.find((p) => IMAGE_EXT_RE.test(p)) ?? FALLBACK_DRAG_ICON;
+        void startDrag({ item: paths, icon: iconPath, mode: "copy" }).catch(() => {});
+      }
+    };
+
+    const onUp = () => {
+      cleanup();
+    };
+
+    const cleanup = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  }
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -99,6 +141,56 @@ export function HistoryView({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-3">
+      {/* Persistent Resume Checkpoints (.ljruipart) */}
+      {incompleteTransfers.length > 0 && (
+        <div className="rounded-2xl border border-amber-500/35 bg-amber-500/8 p-3.5">
+          <div className="mb-2 flex items-center gap-2 text-xs font-semibold text-amber-200">
+            <HardDriveDownload className="h-4 w-4 text-amber-400" />
+            Tệp tải dở có thể tiếp tục (Resume Checkpoints — {incompleteTransfers.length})
+          </div>
+          <div className="max-h-36 space-y-2 overflow-y-auto pr-1">
+            {incompleteTransfers.map((cp) => (
+              <div
+                key={cp.checkpoint_path}
+                className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/20 bg-[#060911]/85 px-3 py-2 text-xs"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="truncate font-medium text-white">{cp.file_name}</span>
+                    <span className="shrink-0 font-mono text-[11px] text-amber-300 tabular-nums">
+                      {formatBytes(cp.downloaded_bytes)} / {formatBytes(cp.total_bytes)} (
+                      {cp.percent.toFixed(1)}%)
+                    </span>
+                  </div>
+                  <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                    <div
+                      className="h-full rounded-full bg-gradient-to-r from-amber-400 to-[#00D4FF]"
+                      style={{ width: `${Math.min(100, Math.max(0, cp.percent))}%` }}
+                    />
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={discardingPath === cp.checkpoint_path}
+                  onClick={async () => {
+                    setDiscardingPath(cp.checkpoint_path);
+                    try {
+                      await onDiscardIncomplete(cp.checkpoint_path);
+                    } finally {
+                      setDiscardingPath(null);
+                    }
+                  }}
+                  className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg bg-rose-500/15 px-2.5 py-1.5 text-[11px] font-medium text-rose-300 transition hover:bg-rose-500/25 disabled:opacity-40"
+                >
+                  <Trash2 className="h-3 w-3" />
+                  Xóa tệp tạm
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Search + Clear Toolbar */}
       <div className="flex items-center gap-2">
         <div className="relative flex-1">
@@ -140,6 +232,7 @@ export function HistoryView({
           {filtered.map((item) => {
             const isSend = item.direction === "send";
             const openPath = item.saved_paths[0];
+            const canDragOut = item.saved_paths.length > 0 && !item.is_clipboard;
             const hasImageThumb = Boolean(openPath && IMAGE_EXT_RE.test(openPath));
             const quickUrl = item.quick_text ? extractFirstHttpUrl(item.quick_text) : null;
 
@@ -149,6 +242,16 @@ export function HistoryView({
                 className="glass-panel flex items-center justify-between gap-3 rounded-xl px-4 py-3 transition hover:border-cyan-500/30"
               >
                 <div className="flex min-w-0 items-center gap-3">
+                  {canDragOut && (
+                    <button
+                      type="button"
+                      onMouseDown={(e) => handleDragMouseDown(e, item.saved_paths)}
+                      title="Kéo thả tệp này sang Zalo, Discord, Photoshop hoặc Explorer"
+                      className="flex h-8 w-6 shrink-0 cursor-grab items-center justify-center rounded-md text-slate-500 transition hover:bg-slate-800 hover:text-cyan-300 active:cursor-grabbing"
+                    >
+                      <GripVertical className="h-4 w-4" />
+                    </button>
+                  )}
                   {hasImageThumb && openPath ? (
                     <ImageThumbnail path={openPath} />
                   ) : (

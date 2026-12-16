@@ -34,6 +34,25 @@ export interface LanLinkInfo {
   hint: string;
 }
 
+export interface TrustedPeer {
+  device_id: string;
+  device_name: string;
+  identity_pubkey_hex: string;
+  paired_at: number;
+}
+
+export interface IncompleteTransferInfo {
+  checkpoint_path: string;
+  part_path: string;
+  file_name: string;
+  downloaded_bytes: number;
+  total_bytes: number;
+  completed_chunks: number;
+  total_chunks: number;
+  percent: number;
+  updated_at: number;
+}
+
 export interface PeerInfo {
   device_id: string;
   device_name: string;
@@ -128,6 +147,8 @@ export interface AppSettings {
   hot_drop_enabled: boolean;
   hot_drop_dir: string;
   onboarding_completed: boolean;
+  room_passphrase: string;
+  strict_tofu: boolean;
 }
 
 export interface ClipboardNotice {
@@ -161,6 +182,14 @@ export interface WebDropDeviceRequest {
   user_agent: string;
   status: "pending" | "approved" | "denied" | string;
   requested_at: number;
+}
+
+export interface WebDropRememberedDevice {
+  browser_id: string;
+  device_label: string;
+  user_agent: string;
+  approved_at: number;
+  expires_at: number;
 }
 
 export interface WebDropSessionInfo {

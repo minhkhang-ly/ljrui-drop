@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::UdpSocket;
@@ -34,11 +35,11 @@ pub struct PeerInfo {
 pub struct PeerRegistry {
     peers: Arc<RwLock<HashMap<String, PeerInfo>>>,
     trusted: TrustedPeerStore,
-    auto_trust_psk_peers: bool,
+    auto_trust_psk_peers: Arc<AtomicBool>,
 }
 
 impl PeerRegistry {
-    pub fn new(trusted: TrustedPeerStore, auto_trust_psk_peers: bool) -> Self {
+    pub fn new(trusted: TrustedPeerStore, auto_trust_psk_peers: Arc<AtomicBool>) -> Self {
         Self {
             peers: Arc::new(RwLock::new(HashMap::new())),
             trusted,
@@ -46,8 +47,12 @@ impl PeerRegistry {
         }
     }
 
+    pub fn clear(&self) {
+        self.peers.write().unwrap().clear();
+    }
+
     pub fn upsert(&self, beacon: DiscoveryBeacon, ip: IpAddr, now_unix: u64) {
-        let is_trusted = self.auto_trust_psk_peers
+        let is_trusted = self.auto_trust_psk_peers.load(Ordering::Relaxed)
             || self
                 .trusted
                 .is_trusted(&beacon.device_id, &beacon.identity_pubkey_hex);
@@ -75,7 +80,7 @@ impl PeerRegistry {
     pub fn refresh_trust_and_liveness(&self, now_unix: u64) -> Vec<PeerInfo> {
         let mut guard = self.peers.write().unwrap();
         for peer in guard.values_mut() {
-            peer.is_trusted = self.auto_trust_psk_peers
+            peer.is_trusted = self.auto_trust_psk_peers.load(Ordering::Relaxed)
                 || self
                     .trusted
                     .is_trusted(&peer.device_id, &peer.identity_pubkey_hex);
@@ -346,7 +351,7 @@ pub fn spawn_discovery(
     tcp_port: u16,
     device_name: String,
     identity: DeviceIdentity,
-    psk: [u8; 32],
+    psk: Arc<RwLock<[u8; 32]>>,
     registry: PeerRegistry,
     recent_peers: RecentPeersStore,
     rescan_notify: Arc<Notify>,
@@ -354,7 +359,6 @@ pub fn spawn_discovery(
     on_packet_dropped: Arc<dyn Fn(IpAddr) + Send + Sync>,
     mut shutdown: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
-    let cluster_secret = hex::encode(psk);
     let socket = Arc::new(bind_udp_discovery_socket(udp_port)?);
     let own_device_id = identity.device_id();
     let own_pubkey_hex = identity.public_key_hex();
@@ -362,7 +366,7 @@ pub fn spawn_discovery(
     // Task 1: Periodic signed multi-NIC broadcast + multicast + recent-peer unicast
     {
         let sock = socket.clone();
-        let secret = cluster_secret.clone();
+        let psk_ref = psk.clone();
         let dev_id = own_device_id.clone();
         let dev_name = device_name.clone();
         let pubkey_hex = own_pubkey_hex.clone();
@@ -381,6 +385,7 @@ pub fn spawn_discovery(
                     _ = rescan_notify.notified() => true,
                 };
                 if should_send {
+                    let secret = hex::encode(*psk_ref.read().unwrap());
                     let beacon = DiscoveryBeacon {
                         device_id: dev_id.clone(),
                         device_name: dev_name.clone(),
@@ -401,6 +406,7 @@ pub fn spawn_discovery(
     {
         let sock = socket.clone();
         let reg = registry.clone();
+        let psk_ref = psk;
         let recent = recent_peers;
         let cb = on_peers_updated.clone();
         let on_drop = on_packet_dropped;
@@ -416,7 +422,8 @@ pub fn spawn_discovery(
                     res = sock.recv_from(&mut buf) => {
                         if let Ok((len, addr)) = res {
                             let now = now_unix();
-                            if let Some(beacon) = verify_beacon(&buf[..len], &cluster_secret, now) {
+                            let secret = hex::encode(*psk_ref.read().unwrap());
+                            if let Some(beacon) = verify_beacon(&buf[..len], &secret, now) {
                                 if beacon.device_id != own_device_id {
                                     let resolved_ip = resolve_peer_ip(
                                         addr.ip(),
@@ -467,7 +474,7 @@ mod tests {
     fn auto_trust_psk_peers_marks_discovered_peer_trusted() {
         let dir = tempdir().unwrap();
         let store = TrustedPeerStore::load(&dir.path().join("trusted_peers.json"));
-        let registry = PeerRegistry::new(store, true);
+        let registry = PeerRegistry::new(store, Arc::new(AtomicBool::new(true)));
 
         let beacon = DiscoveryBeacon {
             device_id: "abcdef0123456789".to_string(),

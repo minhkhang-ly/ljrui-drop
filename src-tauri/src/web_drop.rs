@@ -56,6 +56,15 @@ pub struct WebDropSessionInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebDropRememberedDevice {
+    pub browser_id: String,
+    pub device_label: String,
+    pub user_agent: String,
+    pub approved_at: u64,
+    pub expires_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WebDropReceivedNotice {
     pub file_name: String,
     pub saved_path: String,
@@ -65,12 +74,98 @@ pub struct WebDropReceivedNotice {
 
 pub type OnFileUploaded = Arc<dyn Fn(TransferHistoryItem, WebDropReceivedNotice) + Send + Sync>;
 pub type OnDevicesChanged = Arc<dyn Fn(Vec<WebDropDeviceRequest>) + Send + Sync>;
+pub type OnClipboardFromMobile = Arc<dyn Fn(String) + Send + Sync>;
 pub type OnSessionExpired = Arc<dyn Fn() + Send + Sync>;
+
+const WEB_DROP_TRUSTED_FILE: &str = "web_drop_trusted.json";
+const REMEMBER_TTL_SECS: u64 = 86_400; // 24h
+const MOBILE_ICON_PNG: &[u8] = include_bytes!("../icons/128x128@2x.png");
+
+fn valid_browser_id(id: &str) -> bool {
+    let t = id.trim();
+    !t.is_empty()
+        && t.len() <= 128
+        && t.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+pub fn load_remembered_devices(app_data_dir: &Path) -> Vec<WebDropRememberedDevice> {
+    let path = app_data_dir.join(WEB_DROP_TRUSTED_FILE);
+    let now = now_unix();
+    let mut list: Vec<WebDropRememberedDevice> = fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<WebDropRememberedDevice>>(&s).ok())
+        .unwrap_or_default();
+    let before = list.len();
+    list.retain(|d| now < d.expires_at && valid_browser_id(&d.browser_id));
+    if list.len() != before {
+        save_remembered_devices(app_data_dir, &list);
+    }
+    list.sort_by(|a, b| b.approved_at.cmp(&a.approved_at));
+    list
+}
+
+fn save_remembered_devices(app_data_dir: &Path, list: &[WebDropRememberedDevice]) {
+    let path = app_data_dir.join(WEB_DROP_TRUSTED_FILE);
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(list) {
+        let _ = fs::write(&path, json);
+    }
+}
+
+pub fn remember_browser_device(
+    app_data_dir: &Path,
+    browser_id: &str,
+    device_label: &str,
+    user_agent: &str,
+) -> Option<WebDropRememberedDevice> {
+    let bid = browser_id.trim();
+    if !valid_browser_id(bid) {
+        return None;
+    }
+    let now = now_unix();
+    let entry = WebDropRememberedDevice {
+        browser_id: bid.to_string(),
+        device_label: device_label.to_string(),
+        user_agent: user_agent.chars().take(160).collect(),
+        approved_at: now,
+        expires_at: now.saturating_add(REMEMBER_TTL_SECS),
+    };
+    let mut list = load_remembered_devices(app_data_dir);
+    list.retain(|d| d.browser_id != bid);
+    list.insert(0, entry.clone());
+    save_remembered_devices(app_data_dir, &list);
+    Some(entry)
+}
+
+pub fn revoke_remembered_browser(
+    app_data_dir: &Path,
+    browser_id: &str,
+) -> Vec<WebDropRememberedDevice> {
+    let mut list = load_remembered_devices(app_data_dir);
+    list.retain(|d| d.browser_id != browser_id);
+    save_remembered_devices(app_data_dir, &list);
+    list
+}
+
+pub fn is_browser_remembered(app_data_dir: &Path, browser_id: &str) -> bool {
+    let bid = browser_id.trim();
+    if !valid_browser_id(bid) {
+        return false;
+    }
+    let now = now_unix();
+    load_remembered_devices(app_data_dir)
+        .iter()
+        .any(|d| d.browser_id == bid && now < d.expires_at)
+}
 
 pub struct WebDropHandle {
     pub info: WebDropSessionInfo,
     shared_files: Arc<RwLock<Vec<WebDropFile>>>,
     devices: Arc<RwLock<HashMap<String, WebDropDeviceRequest>>>,
+    shared_clipboard_text: Arc<RwLock<String>>,
     on_devices_changed: OnDevicesChanged,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -122,6 +217,14 @@ impl WebDropHandle {
     pub fn list_devices(&self) -> Vec<WebDropDeviceRequest> {
         let guard = self.devices.read().unwrap();
         sorted_devices(&guard)
+    }
+
+    pub fn set_clipboard_text(&self, text: String) {
+        *self.shared_clipboard_text.write().unwrap() = text;
+    }
+
+    pub fn get_clipboard_text(&self) -> String {
+        self.shared_clipboard_text.read().unwrap().clone()
     }
 
     pub fn shutdown(&self) {
@@ -244,12 +347,15 @@ fn parse_query(query: &str) -> HashMap<String, String> {
 pub async fn start_web_drop_server(
     lan_ip: String,
     preferred_port: u16,
+    app_data_dir: PathBuf,
     download_dir: PathBuf,
     organize_by_date: bool,
     initial_paths: Vec<String>,
+    initial_clipboard_text: String,
     ttl_secs: u64,
     on_uploaded: OnFileUploaded,
     on_devices_changed: OnDevicesChanged,
+    on_clipboard_from_mobile: OnClipboardFromMobile,
     on_expired: OnSessionExpired,
 ) -> Result<WebDropHandle, String> {
     let listener =
@@ -268,6 +374,7 @@ pub async fn start_web_drop_server(
 
     let shared_files = Arc::new(RwLock::new(Vec::<WebDropFile>::new()));
     let devices = Arc::new(RwLock::new(HashMap::<String, WebDropDeviceRequest>::new()));
+    let shared_clipboard_text = Arc::new(RwLock::new(initial_clipboard_text));
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
     let mut handle = WebDropHandle {
@@ -282,6 +389,7 @@ pub async fn start_web_drop_server(
         },
         shared_files: shared_files.clone(),
         devices: devices.clone(),
+        shared_clipboard_text: shared_clipboard_text.clone(),
         on_devices_changed: on_devices_changed.clone(),
         shutdown_tx: shutdown_tx.clone(),
     };
@@ -305,6 +413,7 @@ pub async fn start_web_drop_server(
     }
 
     let token_arc = Arc::new(token);
+    let app_dir_arc = Arc::new(app_data_dir);
     let dl_dir = Arc::new(download_dir);
 
     tokio::spawn(async move {
@@ -320,9 +429,12 @@ pub async fn start_web_drop_server(
                         let tok = token_arc.clone();
                         let files_ref = shared_files.clone();
                         let devices_ref = devices.clone();
+                        let clip_ref = shared_clipboard_text.clone();
+                        let app_dir = app_dir_arc.clone();
                         let dl = dl_dir.clone();
                         let cb = on_uploaded.clone();
                         let dev_cb = on_devices_changed.clone();
+                        let clip_cb = on_clipboard_from_mobile.clone();
                         tokio::spawn(async move {
                             let _ = handle_http_client(
                                 stream,
@@ -331,10 +443,13 @@ pub async fn start_web_drop_server(
                                 expires_at,
                                 files_ref,
                                 devices_ref,
+                                clip_ref,
+                                app_dir,
                                 dl,
                                 organize_by_date,
                                 cb,
                                 dev_cb,
+                                clip_cb,
                             )
                             .await;
                         });
@@ -355,10 +470,13 @@ async fn handle_http_client(
     expires_at: u64,
     shared_files: Arc<RwLock<Vec<WebDropFile>>>,
     devices: Arc<RwLock<HashMap<String, WebDropDeviceRequest>>>,
+    shared_clipboard_text: Arc<RwLock<String>>,
+    app_data_dir: Arc<PathBuf>,
     download_dir: Arc<PathBuf>,
     organize_by_date: bool,
     on_uploaded: OnFileUploaded,
     on_devices_changed: OnDevicesChanged,
+    on_clipboard_from_mobile: OnClipboardFromMobile,
 ) -> std::io::Result<()> {
     let _ = stream.set_nodelay(true);
 
@@ -429,16 +547,31 @@ async fn handle_http_client(
         return Ok(());
     }
 
-    // Anti-hijack per-device approval gate
+    // Anti-hijack per-device approval gate (or auto-approve if browser_id remembered < 24h)
     let device_key = peer_ip.to_string();
     let ua = headers.get("user-agent").cloned().unwrap_or_default();
     let label = describe_user_agent(&ua);
+    let browser_id = headers
+        .get("x-browser-id")
+        .cloned()
+        .or_else(|| query.get("bid").cloned())
+        .filter(|b| valid_browser_id(b));
+    let remembered = browser_id
+        .as_deref()
+        .map(|b| is_browser_remembered(&app_data_dir, b))
+        .unwrap_or(false);
 
-    let (status, newly_registered_list) = {
+    let (status, updated_devices_list) = {
         let mut guard = devices.write().unwrap();
-        if let Some(existing) = guard.get(&device_key) {
-            (existing.status.clone(), None)
+        if let Some(existing) = guard.get_mut(&device_key) {
+            if existing.status == "pending" && remembered {
+                existing.status = "approved".to_string();
+                ("approved".to_string(), Some(sorted_devices(&guard)))
+            } else {
+                (existing.status.clone(), None)
+            }
         } else {
+            let initial_status = if remembered { "approved" } else { "pending" };
             guard.insert(
                 device_key.clone(),
                 WebDropDeviceRequest {
@@ -446,20 +579,20 @@ async fn handle_http_client(
                     ip: device_key.clone(),
                     device_label: label.clone(),
                     user_agent: ua.chars().take(160).collect(),
-                    status: "pending".to_string(),
+                    status: initial_status.to_string(),
                     requested_at: now_unix(),
                 },
             );
-            ("pending".to_string(), Some(sorted_devices(&guard)))
+            (initial_status.to_string(), Some(sorted_devices(&guard)))
         }
     };
-    if let Some(list) = newly_registered_list {
+    if let Some(list) = updated_devices_list {
         on_devices_changed(list);
     }
 
     // Allow status polling endpoint for the mobile waiting screen
     if method == "GET" && path == "/api/approval-status" {
-        let body = serde_json::json!({ "status": status }).to_string();
+        let body = serde_json::json!({ "status": status, "remembered": remembered }).to_string();
         write_simple_response(
             &mut stream,
             "200 OK",
@@ -513,6 +646,158 @@ async fn handle_http_client(
                 html.as_bytes(),
             )
             .await?;
+        }
+        ("GET", "/manifest.webmanifest") => {
+            let manifest = serde_json::json!({
+                "name": "LjruiDrop Web Drop",
+                "short_name": "LjruiDrop",
+                "start_url": format!("/?token={}", expected_token),
+                "display": "standalone",
+                "background_color": "#060911",
+                "theme_color": "#00D4FF",
+                "icons": [
+                    {
+                        "src": format!("/icon.png?token={}", expected_token),
+                        "sizes": "256x256",
+                        "type": "image/png"
+                    }
+                ]
+            })
+            .to_string();
+            write_simple_response(
+                &mut stream,
+                "200 OK",
+                "application/manifest+json; charset=utf-8",
+                manifest.as_bytes(),
+            )
+            .await?;
+        }
+        ("GET", "/sw.js") => {
+            let sw = concat!(
+                "self.addEventListener('install', () => self.skipWaiting());\n",
+                "self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()));\n",
+                "self.addEventListener('fetch', () => {});\n"
+            );
+            write_simple_response(
+                &mut stream,
+                "200 OK",
+                "application/javascript; charset=utf-8",
+                sw.as_bytes(),
+            )
+            .await?;
+        }
+        ("GET", "/icon.png") => {
+            write_simple_response(&mut stream, "200 OK", "image/png", MOBILE_ICON_PNG).await?;
+        }
+        ("GET", "/api/clipboard") => {
+            let text = shared_clipboard_text.read().unwrap().clone();
+            let body = serde_json::json!({
+                "text": text,
+                "remembered": remembered,
+            })
+            .to_string();
+            write_simple_response(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                body.as_bytes(),
+            )
+            .await?;
+        }
+        ("POST", "/api/clipboard") => {
+            let content_len: u64 = headers
+                .get("content-length")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            let raw_body =
+                match read_request_body(&mut stream, leftover, content_len, 1024 * 1024).await {
+                    Ok(b) => b,
+                    Err(_) => {
+                        write_simple_response(
+                            &mut stream,
+                            "400 Bad Request",
+                            "application/json",
+                            br#"{"ok":false,"error":"Body too large or truncated"}"#,
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                };
+            #[derive(Deserialize)]
+            struct ClipReq {
+                text: String,
+            }
+            let Ok(parsed) = serde_json::from_slice::<ClipReq>(&raw_body) else {
+                write_simple_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    br#"{"ok":false,"error":"Invalid JSON"}"#,
+                )
+                .await?;
+                return Ok(());
+            };
+            *shared_clipboard_text.write().unwrap() = parsed.text.clone();
+            on_clipboard_from_mobile(parsed.text);
+            write_simple_response(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                br#"{"ok":true}"#,
+            )
+            .await?;
+        }
+        ("POST", "/api/remember") => {
+            let content_len: u64 = headers
+                .get("content-length")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            let raw_body = read_request_body(&mut stream, leftover, content_len, 4096)
+                .await
+                .unwrap_or_default();
+            #[derive(Deserialize, Default)]
+            struct RememberReq {
+                browser_id: Option<String>,
+                remember: Option<bool>,
+            }
+            let parsed = serde_json::from_slice::<RememberReq>(&raw_body).unwrap_or_default();
+            let bid = parsed.browser_id.or(browser_id).unwrap_or_default();
+            let should_remember = parsed.remember.unwrap_or(true);
+            if !valid_browser_id(&bid) {
+                write_simple_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    br#"{"ok":false,"error":"Missing or invalid browser_id"}"#,
+                )
+                .await?;
+                return Ok(());
+            }
+            if should_remember {
+                let entry = remember_browser_device(&app_data_dir, &bid, &label, &ua);
+                let body = serde_json::json!({
+                    "ok": true,
+                    "remembered": true,
+                    "expires_at": entry.map(|e| e.expires_at).unwrap_or(0),
+                })
+                .to_string();
+                write_simple_response(
+                    &mut stream,
+                    "200 OK",
+                    "application/json; charset=utf-8",
+                    body.as_bytes(),
+                )
+                .await?;
+            } else {
+                revoke_remembered_browser(&app_data_dir, &bid);
+                write_simple_response(
+                    &mut stream,
+                    "200 OK",
+                    "application/json; charset=utf-8",
+                    br#"{"ok":true,"remembered":false}"#,
+                )
+                .await?;
+            }
         }
         ("GET", "/api/files") => {
             let list = shared_files.read().unwrap().clone();
@@ -727,6 +1012,33 @@ async fn stream_file_download(stream: &mut TcpStream, entry: &WebDropFile) -> st
     Ok(())
 }
 
+async fn read_request_body(
+    stream: &mut TcpStream,
+    leftover: &[u8],
+    content_length: u64,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ()> {
+    let target_len = content_length as usize;
+    if target_len > max_bytes {
+        return Err(());
+    }
+    let mut body = Vec::with_capacity(target_len);
+    let take = target_len.min(leftover.len());
+    body.extend_from_slice(&leftover[..take]);
+    let mut buf = [0u8; 4096];
+    while body.len() < target_len {
+        let to_read = (target_len - body.len()).min(buf.len());
+        let Ok(n) = stream.read(&mut buf[..to_read]).await else {
+            return Err(());
+        };
+        if n == 0 {
+            return Err(());
+        }
+        body.extend_from_slice(&buf[..n]);
+    }
+    Ok(body)
+}
+
 async fn write_simple_response(
     stream: &mut TcpStream,
     status: &str,
@@ -786,9 +1098,25 @@ fn render_approval_waiting_page(token: &str, device_label: &str, ip: &str) -> St
   </div>
 <script>
 const TOKEN = "{token}";
+function getBrowserId() {{
+  try {{
+    let id = localStorage.getItem("ljruidrop_browser_id");
+    if (!id) {{
+      id = (window.crypto && crypto.randomUUID)
+        ? crypto.randomUUID()
+        : "wd-" + Math.random().toString(36).slice(2) + "-" + Date.now().toString(36);
+      localStorage.setItem("ljruidrop_browser_id", id);
+    }}
+    return id;
+  }} catch {{
+    return "";
+  }}
+}}
+const BID = getBrowserId();
 async function poll() {{
   try {{
-    const res = await fetch(`/api/approval-status?token=${{encodeURIComponent(TOKEN)}}`, {{ cache: "no-store" }});
+    const url = `/api/approval-status?token=${{encodeURIComponent(TOKEN)}}&bid=${{encodeURIComponent(BID)}}`;
+    const res = await fetch(url, {{ cache: "no-store", headers: BID ? {{ "X-Browser-Id": BID }} : {{}} }});
     if (res.status === 410) {{
       document.getElementById("spinner").style.display = "none";
       document.getElementById("title").textContent = "Phiên QR đã hết hạn";
@@ -809,7 +1137,7 @@ async function poll() {{
   }} catch {{}}
   setTimeout(poll, 1200);
 }}
-setTimeout(poll, 1000);
+setTimeout(poll, 60);
 </script>
 </body>
 </html>"##,
@@ -826,56 +1154,147 @@ fn render_mobile_page(token: &str) -> String {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1" />
+<meta name="theme-color" content="#00D4FF" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<link rel="manifest" href="/manifest.webmanifest?token={token}" />
+<link rel="apple-touch-icon" href="/icon.png?token={token}" />
 <title>LjruiDrop Web Drop</title>
 <style>
   :root {{ color-scheme: dark; }}
   * {{ box-sizing: border-box; }}
   body {{ margin:0; font-family: -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:#060911; color:#E2E8F0; padding:16px; }}
-  .wrap {{ max-width:520px; margin:0 auto; }}
-  .card {{ background:#0B101D; border:1px solid rgba(148,163,184,0.14); border-radius:16px; padding:18px; margin-bottom:16px; }}
+  .wrap {{ max-width:540px; margin:0 auto; }}
+  .card {{ background:#0B101D; border:1px solid rgba(148,163,184,0.14); border-radius:16px; padding:16px; margin-bottom:14px; }}
   h1 {{ margin:0 0 4px; font-size:20px; color:#fff; }}
-  .sub {{ margin:0 0 14px; font-size:12px; color:#94A3B8; }}
-  .btn {{ display:inline-flex; align-items:center; justify-content:center; width:100%; padding:13px 16px; border:0; border-radius:12px; font-weight:700; font-size:14px; cursor:pointer; background:linear-gradient(90deg,#00D4FF,#2563EB); color:#020617; }}
-  .btn-sec {{ background:#1E293B; color:#E2E8F0; margin-top:8px; font-weight:600; }}
+  .sub {{ margin:0 0 12px; font-size:12px; color:#94A3B8; }}
+  .dropzone {{ border:2px dashed rgba(0,212,255,0.35); border-radius:14px; padding:16px; text-align:center; background:rgba(6,9,17,0.7); transition:border-color .15s, background .15s; margin-bottom:10px; }}
+  .dropzone.over {{ border-color:#00D4FF; background:rgba(0,212,255,0.12); }}
+  .btn {{ display:inline-flex; align-items:center; justify-content:center; width:100%; padding:12px 14px; border:0; border-radius:12px; font-weight:700; font-size:14px; cursor:pointer; background:linear-gradient(90deg,#00D4FF,#2563EB); color:#020617; }}
+  .btn-sec {{ background:#1E293B; color:#E2E8F0; font-weight:600; border:0; border-radius:9px; padding:7px 11px; font-size:12px; cursor:pointer; }}
   .item {{ background:#060911; border:1px solid rgba(148,163,184,0.12); border-radius:12px; padding:11px 12px; margin-top:10px; font-size:13px; }}
   .row {{ display:flex; align-items:center; justify-content:space-between; gap:10px; }}
   .name {{ overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-weight:600; color:#F8FAFC; }}
-  .meta {{ font-size:11px; color:#94A3B8; margin-top:2px; }}
+  .meta {{ font-size:11px; color:#94A3B8; margin-top:2px; font-variant-numeric:tabular-nums; }}
   .bar {{ height:6px; border-radius:99px; background:#1E293B; overflow:hidden; margin-top:8px; }}
-  .fill {{ height:100%; width:0%; background:linear-gradient(90deg,#00D4FF,#2563EB); transition:width .12s; }}
-  a.dl {{ text-decoration:none; padding:7px 12px; border-radius:9px; background:rgba(0,212,255,0.16); color:#67E8F9; font-size:12px; font-weight:600; flex-shrink:0; }}
+  .fill {{ height:100%; width:0%; background:linear-gradient(90deg,#00D4FF,#2563EB); transition:width .1s; }}
+  .dl {{ border:0; padding:7px 12px; border-radius:9px; background:rgba(0,212,255,0.16); color:#67E8F9; font-size:12px; font-weight:600; flex-shrink:0; cursor:pointer; }}
+  textarea {{ width:100%; min-height:74px; border-radius:10px; border:1px solid rgba(148,163,184,0.2); background:#060911; color:#F1F5F9; padding:10px; font-size:13px; font-family:inherit; resize:vertical; }}
+  .toggle {{ display:flex; align-items:center; justify-content:space-between; gap:10px; margin-top:10px; padding-top:10px; border-top:1px solid rgba(148,163,184,0.12); font-size:12px; color:#CBD5E1; }}
+  .toggle input {{ width:18px; height:18px; accent-color:#00D4FF; cursor:pointer; }}
 </style>
 </head>
 <body>
 <div class="wrap">
   <div class="card">
-    <h1>LjruiDrop Web Drop</h1>
-    <p class="sub">Thiết bị đã được xác thực • Truyền tệp LAN tốc độ cao trực tiếp với PC.</p>
+    <div class="row">
+      <div>
+        <h1>LjruiDrop Web Drop</h1>
+        <p class="sub" style="margin-bottom:0">PWA 2 chiều LAN • Gửi ảnh/video gốc không nén &amp; Clipboard.</p>
+      </div>
+      <button id="installBtn" class="btn-sec" style="display:none">Cài PWA</button>
+    </div>
+    <label class="toggle">
+      <span>Ghi nhớ trình duyệt này trong 24h</span>
+      <input id="rememberChk" type="checkbox" />
+    </label>
+    <div id="rememberNote" class="meta" style="margin-top:4px"></div>
+  </div>
+
+  <div class="card">
+    <div id="dropzone" class="dropzone">
+      <div style="font-size:13px;font-weight:600;color:#fff;margin-bottom:4px">Kéo-thả hoặc chọn nhiều ảnh/video gốc</div>
+      <div class="meta">Streaming trực tiếp xuống PC • Không giới hạn dung lượng</div>
+    </div>
     <input id="picker" type="file" multiple style="display:none" />
     <button class="btn" onclick="document.getElementById('picker').click()">Chọn ảnh / video / tệp gửi lên PC</button>
     <div id="uploads"></div>
   </div>
+
+  <div class="card">
+    <div class="row" style="margin-bottom:8px">
+      <strong style="color:#fff;font-size:15px">Clipboard 2 chiều với PC</strong>
+      <button class="btn-sec" onclick="loadClipboard()">Đồng bộ từ PC</button>
+    </div>
+    <textarea id="clipInput" placeholder="Dán hoặc nhập văn bản để gửi lên Clipboard PC..."></textarea>
+    <div class="row" style="margin-top:8px">
+      <button class="btn-sec" style="flex:1" onclick="copyFromPc()">Copy text từ PC</button>
+      <button class="btn" style="flex:1;padding:9px 12px;font-size:13px" onclick="sendClipboardToPc()">Gửi lên Clipboard PC</button>
+    </div>
+    <div id="clipMsg" class="meta" style="margin-top:6px"></div>
+  </div>
+
   <div class="card">
     <div class="row" style="margin-bottom:6px">
       <strong style="color:#fff;font-size:15px">Tệp PC đang chia sẻ</strong>
-      <button class="btn-sec" style="width:auto;padding:6px 10px;margin:0;font-size:12px;border-radius:8px;border:0" onclick="loadFiles()">Làm mới</button>
+      <button class="btn-sec" onclick="loadFiles()">Làm mới</button>
     </div>
     <div id="files" class="sub" style="margin:6px 0 0">Đang tải...</div>
   </div>
 </div>
 <script>
 const TOKEN = "{token}";
+function getBrowserId() {{
+  try {{
+    let id = localStorage.getItem("ljruidrop_browser_id");
+    if (!id) {{
+      id = (window.crypto && crypto.randomUUID)
+        ? crypto.randomUUID()
+        : "wd-" + Math.random().toString(36).slice(2) + "-" + Date.now().toString(36);
+      localStorage.setItem("ljruidrop_browser_id", id);
+    }}
+    return id;
+  }} catch {{
+    return "";
+  }}
+}}
+const BID = getBrowserId();
+function apiHeaders(extra = {{}}) {{
+  const h = Object.assign({{}}, extra);
+  if (BID) h["X-Browser-Id"] = BID;
+  return h;
+}}
+if ("serviceWorker" in navigator) {{
+  navigator.serviceWorker.register(`/sw.js?token=${{encodeURIComponent(TOKEN)}}`).catch(() => {{}});
+}}
+let deferredPrompt = null;
+window.addEventListener("beforeinstallprompt", (e) => {{
+  e.preventDefault();
+  deferredPrompt = e;
+  const btn = document.getElementById("installBtn");
+  btn.style.display = "inline-flex";
+  btn.onclick = async () => {{
+    if (!deferredPrompt) return;
+    deferredPrompt.prompt();
+    await deferredPrompt.userChoice;
+    deferredPrompt = null;
+    btn.style.display = "none";
+  }};
+}});
+
 function fmt(b) {{
   if (!b) return "0 B";
   const u = ["B","KB","MB","GB"];
   const i = Math.min(Math.floor(Math.log(b)/Math.log(1024)), 3);
   return (b/Math.pow(1024,i)).toFixed(i===0?0:1) + " " + u[i];
 }}
+
+const dz = document.getElementById("dropzone");
+dz.addEventListener("dragover", (e) => {{ e.preventDefault(); dz.classList.add("over"); }});
+dz.addEventListener("dragleave", () => dz.classList.remove("over"));
+dz.addEventListener("drop", async (e) => {{
+  e.preventDefault();
+  dz.classList.remove("over");
+  const files = Array.from(e.dataTransfer?.files || []);
+  for (const f of files) await uploadOne(f);
+}});
+
 document.getElementById("picker").addEventListener("change", async (e) => {{
   const files = Array.from(e.target.files || []);
   for (const f of files) await uploadOne(f);
   e.target.value = "";
 }});
+
 function uploadOne(file) {{
   return new Promise((resolve) => {{
     const box = document.createElement("div");
@@ -886,12 +1305,16 @@ function uploadOne(file) {{
     const fill = box.querySelector(".fill");
     const pct = box.querySelector(".pct");
     const xhr = new XMLHttpRequest();
-    xhr.open("POST", `/upload?token=${{encodeURIComponent(TOKEN)}}&name=${{encodeURIComponent(file.name)}}`);
+    const started = performance.now();
+    xhr.open("POST", `/upload?token=${{encodeURIComponent(TOKEN)}}&name=${{encodeURIComponent(file.name)}}&bid=${{encodeURIComponent(BID)}}`);
+    if (BID) xhr.setRequestHeader("X-Browser-Id", BID);
     xhr.upload.onprogress = (ev) => {{
       if (ev.lengthComputable) {{
         const p = Math.round((ev.loaded / ev.total) * 100);
+        const secs = Math.max(0.05, (performance.now() - started) / 1000);
+        const mbps = (ev.loaded / (1024 * 1024)) / secs;
         fill.style.width = p + "%";
-        pct.textContent = p + "%";
+        pct.textContent = `${{p}}% • ${{mbps.toFixed(1)}} MB/s`;
       }}
     }};
     xhr.onload = () => {{
@@ -909,10 +1332,58 @@ function uploadOne(file) {{
     xhr.send(file);
   }});
 }}
+
+async function downloadWithProgress(f, btnEl, statusEl, fillEl, barEl) {{
+  const url = `/download/${{f.index}}?token=${{encodeURIComponent(TOKEN)}}&bid=${{encodeURIComponent(BID)}}`;
+  btnEl.disabled = true;
+  btnEl.textContent = "Đang tải...";
+  barEl.style.display = "block";
+  const started = performance.now();
+  try {{
+    const res = await fetch(url, {{ headers: apiHeaders() }});
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    if (!res.body || !res.body.getReader) {{
+      window.location.href = url;
+      return;
+    }}
+    const total = Number(res.headers.get("Content-Length") || f.size || 0);
+    const reader = res.body.getReader();
+    const chunks = [];
+    let loaded = 0;
+    while (true) {{
+      const {{ done, value }} = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      loaded += value.byteLength;
+      const secs = Math.max(0.05, (performance.now() - started) / 1000);
+      const mbps = (loaded / (1024 * 1024)) / secs;
+      const p = total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 0;
+      fillEl.style.width = p + "%";
+      statusEl.textContent = `${{fmt(loaded)}} / ${{fmt(total)}} (${{p}}%) • ${{mbps.toFixed(1)}} MB/s`;
+    }}
+    const blob = new Blob(chunks);
+    const objUrl = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = objUrl;
+    a.download = f.name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(objUrl), 5000);
+    fillEl.style.width = "100%";
+    btnEl.textContent = "Đã tải";
+  }} catch (err) {{
+    statusEl.textContent = "Tải lỗi: " + err;
+    btnEl.textContent = "Thử lại";
+  }} finally {{
+    btnEl.disabled = false;
+  }}
+}}
+
 async function loadFiles() {{
   const root = document.getElementById("files");
   try {{
-    const res = await fetch(`/api/files?token=${{encodeURIComponent(TOKEN)}}`);
+    const res = await fetch(`/api/files?token=${{encodeURIComponent(TOKEN)}}&bid=${{encodeURIComponent(BID)}}`, {{ headers: apiHeaders() }});
     if (res.status === 410) {{
       root.textContent = "Phiên Web Drop đã hết hạn (quá 10 phút).";
       return;
@@ -925,7 +1396,9 @@ async function loadFiles() {{
     root.innerHTML = "";
     for (const f of list) {{
       const el = document.createElement("div");
-      el.className = "item row";
+      el.className = "item";
+      const top = document.createElement("div");
+      top.className = "row";
       const info = document.createElement("div");
       info.style.minWidth = "0";
       const nm = document.createElement("div");
@@ -935,18 +1408,94 @@ async function loadFiles() {{
       sz.className = "meta";
       sz.textContent = fmt(f.size);
       info.appendChild(nm); info.appendChild(sz);
-      const a = document.createElement("a");
-      a.className = "dl";
-      a.href = `/download/${{f.index}}?token=${{encodeURIComponent(TOKEN)}}`;
-      a.textContent = "Tải về";
-      el.appendChild(info); el.appendChild(a);
+      const btn = document.createElement("button");
+      btn.className = "dl";
+      btn.textContent = "Tải về";
+      const bar = document.createElement("div");
+      bar.className = "bar";
+      bar.style.display = "none";
+      const fill = document.createElement("div");
+      fill.className = "fill";
+      bar.appendChild(fill);
+      btn.onclick = () => downloadWithProgress(f, btn, sz, fill, bar);
+      top.appendChild(info); top.appendChild(btn);
+      el.appendChild(top); el.appendChild(bar);
       root.appendChild(el);
     }}
   }} catch {{
     root.textContent = "Không tải được danh sách tệp.";
   }}
 }}
+
+let latestPcClip = "";
+async function loadClipboard() {{
+  const msg = document.getElementById("clipMsg");
+  try {{
+    const res = await fetch(`/api/clipboard?token=${{encodeURIComponent(TOKEN)}}&bid=${{encodeURIComponent(BID)}}`, {{ headers: apiHeaders() }});
+    if (!res.ok) return;
+    const data = await res.json();
+    latestPcClip = data.text || "";
+    const input = document.getElementById("clipInput");
+    if (!input.value && latestPcClip) input.value = latestPcClip;
+    document.getElementById("rememberChk").checked = Boolean(data.remembered);
+    document.getElementById("rememberNote").textContent = data.remembered
+      ? "Đã ghi nhớ trình duyệt này trong 24h (lần sau quét QR sẽ tự duyệt)."
+      : "";
+    msg.textContent = latestPcClip
+      ? `Clipboard PC hiện có ${{latestPcClip.length}} ký tự.`
+      : "Clipboard PC đang trống.";
+  }} catch {{}}
+}}
+
+async function copyFromPc() {{
+  await loadClipboard();
+  if (!latestPcClip) return;
+  document.getElementById("clipInput").value = latestPcClip;
+  try {{
+    await navigator.clipboard.writeText(latestPcClip);
+    document.getElementById("clipMsg").textContent = "Đã copy văn bản từ PC vào Clipboard điện thoại.";
+  }} catch {{
+    document.getElementById("clipMsg").textContent = "Đã nạp text từ PC vào ô bên trên (hãy bấm giữ để Copy).";
+  }}
+}}
+
+async function sendClipboardToPc() {{
+  const text = document.getElementById("clipInput").value;
+  const msg = document.getElementById("clipMsg");
+  if (!text) {{ msg.textContent = "Hãy nhập hoặc dán văn bản trước."; return; }}
+  try {{
+    const res = await fetch(`/api/clipboard?token=${{encodeURIComponent(TOKEN)}}&bid=${{encodeURIComponent(BID)}}`, {{
+      method: "POST",
+      headers: apiHeaders({{ "Content-Type": "application/json" }}),
+      body: JSON.stringify({{ text }})
+    }});
+    msg.textContent = res.ok ? "Đã gửi lên Clipboard PC thành công!" : "Gửi thất bại (" + res.status + ")";
+  }} catch {{
+    msg.textContent = "Mất kết nối khi gửi Clipboard.";
+  }}
+}}
+
+document.getElementById("rememberChk").addEventListener("change", async (e) => {{
+  const remember = e.target.checked;
+  const note = document.getElementById("rememberNote");
+  try {{
+    const res = await fetch(`/api/remember?token=${{encodeURIComponent(TOKEN)}}&bid=${{encodeURIComponent(BID)}}`, {{
+      method: "POST",
+      headers: apiHeaders({{ "Content-Type": "application/json" }}),
+      body: JSON.stringify({{ browser_id: BID, remember }})
+    }});
+    if (res.ok) {{
+      note.textContent = remember
+        ? "Đã ghi nhớ trình duyệt này trong 24h."
+        : "Đã tắt ghi nhớ trình duyệt.";
+    }}
+  }} catch {{
+    note.textContent = "Không lưu được trạng thái ghi nhớ.";
+  }}
+}});
+
 loadFiles();
+loadClipboard();
 </script>
 </body>
 </html>"##,
@@ -990,14 +1539,17 @@ mod tests {
         let handle = start_web_drop_server(
             "127.0.0.1".to_string(),
             0,
+            dir.join("data"),
             dir.join("downloads"),
             false,
             vec![share_file.to_string_lossy().to_string()],
+            "PC initial clip".to_string(),
             WEB_DROP_TTL_SECS,
             Arc::new(move |_hist, _notice| {
                 uploaded_flag_c.store(true, std::sync::atomic::Ordering::SeqCst);
             }),
             Arc::new(|_devs| {}),
+            Arc::new(|_clip| {}),
             Arc::new(|| {}),
         )
         .await
@@ -1096,11 +1648,14 @@ mod tests {
         let handle = start_web_drop_server(
             "127.0.0.1".to_string(),
             0,
+            dir.join("data"),
             dir.join("downloads"),
             false,
             vec![],
+            String::new(),
             0, // already expired at creation
             Arc::new(|_, _| {}),
+            Arc::new(|_| {}),
             Arc::new(|_| {}),
             Arc::new(|| {}),
         )
@@ -1120,6 +1675,120 @@ mod tests {
         assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 410 Gone"));
 
         handle.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn web_drop_pwa_two_way_clipboard_and_remember_24h() {
+        let dir = std::env::temp_dir().join(format!("ljruidrop_webdrop_pwa_{}", Uuid::new_v4()));
+        let data_dir = dir.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let received_clip = Arc::new(RwLock::new(String::new()));
+        let received_clip_c = received_clip.clone();
+
+        let handle = start_web_drop_server(
+            "127.0.0.1".to_string(),
+            0,
+            data_dir.clone(),
+            dir.join("downloads"),
+            false,
+            vec![],
+            "From PC".to_string(),
+            WEB_DROP_TTL_SECS,
+            Arc::new(|_, _| {}),
+            Arc::new(|_| {}),
+            Arc::new(move |txt| {
+                *received_clip_c.write().unwrap() = txt;
+            }),
+            Arc::new(|| {}),
+        )
+        .await
+        .expect("start pwa web drop");
+
+        let port = handle.info.port;
+        let tok = handle.info.token.clone();
+
+        // Approve device then remember browser_id for 24h
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let req = format!("GET /?token={} HTTP/1.1\r\nHost: localhost\r\n\r\n", tok);
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut _dump = Vec::new();
+        s.read_to_end(&mut _dump).await.unwrap();
+        handle.set_device_approval("127.0.0.1", true);
+
+        let bid = "phone-browser-uuid-123";
+        let rem_body = format!(r#"{{"browser_id":"{}","remember":true}}"#, bid);
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let req = format!(
+            "POST /api/remember?token={} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+            tok,
+            rem_body.len(),
+            rem_body
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&resp).contains(r#""remembered":true"#));
+        assert_eq!(load_remembered_devices(&data_dir).len(), 1);
+
+        // PWA manifest & 2-way clipboard exchange
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let req = format!(
+            "GET /manifest.webmanifest?token={} HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            tok
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&resp).contains("LjruiDrop Web Drop"));
+
+        let clip_body = r#"{"text":"Hello from iPhone"}"#;
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let req = format!(
+            "POST /api/clipboard?token={} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+            tok,
+            clip_body.len(),
+            clip_body
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200 OK"));
+        assert_eq!(*received_clip.read().unwrap(), "Hello from iPhone");
+
+        handle.shutdown();
+
+        // New session auto-approves the remembered browser_id immediately
+        let handle2 = start_web_drop_server(
+            "127.0.0.1".to_string(),
+            0,
+            data_dir.clone(),
+            dir.join("downloads"),
+            false,
+            vec![],
+            String::new(),
+            WEB_DROP_TTL_SECS,
+            Arc::new(|_, _| {}),
+            Arc::new(|_| {}),
+            Arc::new(|_| {}),
+            Arc::new(|| {}),
+        )
+        .await
+        .unwrap();
+        let mut s = TcpStream::connect(("127.0.0.1", handle2.info.port))
+            .await
+            .unwrap();
+        let req = format!(
+            "GET /api/files?token={}&bid={} HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            handle2.info.token, bid
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200 OK"));
+
+        handle2.shutdown();
         let _ = fs::remove_dir_all(&dir);
     }
 }

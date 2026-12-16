@@ -7,8 +7,8 @@ use core_transfer::engine::{EngineConfig, TransferDirection, TransferEngine, Tra
 use platform_bridge::PlatformProvider;
 use serde::Serialize;
 use state::{
-    clipboard_payload_hash, new_platform, read_clipboard_payload, write_clipboard_payload,
-    AppState, ClipboardRingBuffer, HotDropTracker,
+    clipboard_payload_hash, encode_rgba_to_png, new_platform, read_clipboard_payload,
+    write_clipboard_payload, AppState, ClipboardRingBuffer, HotDropTracker,
 };
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
@@ -117,6 +117,77 @@ pub fn seed_clipboard_hash(state: &AppState) {
     });
 }
 
+async fn broadcast_clipboard_hotkey(
+    handle: &AppHandle,
+    state: &AppState,
+    target_ids: &[String],
+    mime: String,
+    data: Vec<u8>,
+    label: &str,
+) {
+    *state.last_clipboard_hash.lock().unwrap() = Some(clipboard_payload_hash(&mime, &data));
+
+    let peers = state.engine.list_peers();
+    let target_names: Vec<String> = target_ids
+        .iter()
+        .map(|id| {
+            peers
+                .iter()
+                .find(|p| p.device_id == *id)
+                .map(|p| p.device_name.clone())
+                .unwrap_or_else(|| "Peer".to_string())
+        })
+        .collect();
+    let target_summary = if target_names.len() == 1 {
+        target_names[0].clone()
+    } else {
+        format!("{} máy", target_names.len())
+    };
+
+    let updated_ring = state.clipboard_history.record(
+        "sent",
+        Some(target_summary.clone()),
+        mime.clone(),
+        data.clone(),
+    );
+    let _ = handle.emit("ljruidrop://clipboard-history-updated", updated_ring);
+
+    let mut join_set = tokio::task::JoinSet::new();
+    for peer_id in target_ids {
+        let eng = state.engine.clone();
+        let pid = peer_id.clone();
+        let m = mime.clone();
+        let d = data.clone();
+        join_set.spawn(async move { eng.send_clipboard(&pid, m, d).await });
+    }
+
+    let mut ok_count = 0usize;
+    let mut last_err: Option<String> = None;
+    while let Some(res) = join_set.join_next().await {
+        match res {
+            Ok(Ok(_)) => ok_count += 1,
+            Ok(Err(err)) => last_err = Some(err.to_string()),
+            Err(err) => last_err = Some(err.to_string()),
+        }
+    }
+
+    if ok_count > 0 {
+        let msg = format!("Đã gửi {} tới {}", label, target_summary);
+        send_desktop_notification(handle, &format!("LjruiDrop — Đã gửi {}", label), &msg, false);
+        let _ = handle.emit(
+            "ljruidrop://hotkey-notice",
+            serde_json::json!({ "kind": "info", "text": msg }),
+        );
+    } else if let Some(err) = last_err {
+        let msg = format!("Gửi {} thất bại: {}", label, err);
+        send_desktop_notification(handle, "LjruiDrop — Lỗi phím tắt", &msg, false);
+        let _ = handle.emit(
+            "ljruidrop://hotkey-notice",
+            serde_json::json!({ "kind": "error", "text": msg }),
+        );
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _ = tracing_subscriber::fmt()
@@ -130,9 +201,12 @@ pub fn run() {
     let shortcut_send_clip = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyD);
     let shortcut_toggle_win =
         Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyL);
+    let shortcut_screenshot =
+        Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyS);
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_drag::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
@@ -148,7 +222,8 @@ pub fn run() {
                             let Some(state) = handle.try_state::<AppState>() else {
                                 return;
                             };
-                            let Some(target_id) = state.resolve_target_peer_id() else {
+                            let target_ids = state.resolve_target_peer_ids();
+                            if target_ids.is_empty() {
                                 send_desktop_notification(
                                     &handle,
                                     "LjruiDrop (Ctrl+Shift+D)",
@@ -163,7 +238,7 @@ pub fn run() {
                                     }),
                                 );
                                 return;
-                            };
+                            }
 
                             let read_res =
                                 tokio::task::spawn_blocking(read_clipboard_payload).await;
@@ -181,54 +256,70 @@ pub fn run() {
                                 Err(_) => return,
                             };
 
-                            *state.last_clipboard_hash.lock().unwrap() =
-                                Some(clipboard_payload_hash(&mime, &data));
-
-                            let peer_name = state
-                                .engine
-                                .list_peers()
-                                .into_iter()
-                                .find(|p| p.device_id == target_id)
-                                .map(|p| p.device_name)
-                                .unwrap_or_else(|| "Peer".to_string());
-
-                            let updated_ring = state.clipboard_history.record(
-                                "sent",
-                                Some(peer_name.clone()),
-                                mime.clone(),
-                                data.clone(),
-                            );
-                            let _ =
-                                handle.emit("ljruidrop://clipboard-history-updated", updated_ring);
-
-                            match state.engine.send_clipboard(&target_id, mime, data).await {
-                                Ok(_) => {
-                                    let msg = format!("Đã gửi Clipboard tới {}", peer_name);
-                                    send_desktop_notification(
-                                        &handle,
-                                        "LjruiDrop — Đã gửi Clipboard",
-                                        &msg,
-                                        false,
-                                    );
-                                    let _ = handle.emit(
-                                        "ljruidrop://hotkey-notice",
-                                        serde_json::json!({ "kind": "info", "text": msg }),
-                                    );
-                                }
-                                Err(err) => {
-                                    let msg = format!("Gửi Clipboard thất bại: {}", err);
-                                    send_desktop_notification(
-                                        &handle,
-                                        "LjruiDrop — Lỗi phím tắt",
-                                        &msg,
-                                        false,
-                                    );
-                                    let _ = handle.emit(
-                                        "ljruidrop://hotkey-notice",
-                                        serde_json::json!({ "kind": "error", "text": msg }),
-                                    );
-                                }
+                            broadcast_clipboard_hotkey(&handle, &state, &target_ids, mime, data, "Clipboard").await;
+                        });
+                    } else if shortcut == &shortcut_screenshot {
+                        let handle = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let Some(state) = handle.try_state::<AppState>() else {
+                                return;
+                            };
+                            let target_ids = state.resolve_target_peer_ids();
+                            if target_ids.is_empty() {
+                                send_desktop_notification(
+                                    &handle,
+                                    "LjruiDrop (Ctrl+Shift+S)",
+                                    "Không có thiết bị nào đang trực tuyến trong LAN.",
+                                    false,
+                                );
+                                let _ = handle.emit(
+                                    "ljruidrop://hotkey-notice",
+                                    serde_json::json!({
+                                        "kind": "error",
+                                        "text": "Ctrl+Shift+S: Không có thiết bị nào đang trực tuyến."
+                                    }),
+                                );
+                                return;
                             }
+
+                            let platform = state.platform.clone();
+                            let cap_res = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+                                let (w, h, rgba) = platform
+                                    .capture_primary_screen_rgba()
+                                    .map_err(|e| e.to_string())?;
+                                let png_bytes = encode_rgba_to_png(w, h, &rgba)?;
+                                let _ = write_clipboard_payload("image/png", &png_bytes);
+                                Ok(png_bytes)
+                            })
+                            .await;
+
+                            let png_bytes = match cap_res {
+                                Ok(Ok(bytes)) => bytes,
+                                Ok(Err(err)) => {
+                                    send_desktop_notification(
+                                        &handle,
+                                        "LjruiDrop (Ctrl+Shift+S)",
+                                        &err,
+                                        false,
+                                    );
+                                    let _ = handle.emit(
+                                        "ljruidrop://hotkey-notice",
+                                        serde_json::json!({ "kind": "error", "text": err }),
+                                    );
+                                    return;
+                                }
+                                Err(_) => return,
+                            };
+
+                            broadcast_clipboard_hotkey(
+                                &handle,
+                                &state,
+                                &target_ids,
+                                "image/png".to_string(),
+                                png_bytes,
+                                "Ảnh chụp màn hình",
+                            )
+                            .await;
                         });
                     }
                 })
@@ -259,6 +350,8 @@ pub fn run() {
                 app_data_dir.clone(),
                 PathBuf::from(&settings.download_dir),
             );
+            cfg.psk = core_crypto::derive_room_psk(&settings.room_passphrase);
+            cfg.auto_trust_psk_peers = !settings.strict_tofu;
             cfg.auto_accept = settings.auto_accept;
             cfg.max_bandwidth_mbps = settings.max_bandwidth_mbps;
             cfg.organize_by_date = settings.organize_by_date;
@@ -281,6 +374,7 @@ pub fn run() {
                 pending_send_paths: Mutex::new(initial_send_paths),
                 last_clipboard_hash: Arc::new(Mutex::new(None)),
                 selected_peer_id: RwLock::new(None),
+                selected_target_ids: RwLock::new(Vec::new()),
                 web_drop: tokio::sync::Mutex::new(None),
             };
             if settings.live_clipboard_sync {
@@ -289,7 +383,7 @@ pub fn run() {
             app.manage(app_state);
 
             // Register global hotkeys best-effort (never crash if occupied by another app)
-            for sc in [shortcut_send_clip, shortcut_toggle_win] {
+            for sc in [shortcut_send_clip, shortcut_toggle_win, shortcut_screenshot] {
                 if let Err(err) = app.global_shortcut().register(sc) {
                     tracing::warn!("Could not register global shortcut {:?}: {}", sc, err);
                 }
@@ -771,11 +865,17 @@ pub fn run() {
             commands::update_settings,
             commands::show_main_window_cmd,
             commands::set_selected_peer,
+            commands::set_selected_peers,
+            commands::get_trusted_peers,
+            commands::trust_peer_direct,
+            commands::remove_trusted_peer,
             commands::open_download_folder,
             commands::open_file,
             commands::get_image_thumbnail,
             commands::get_transfer_history,
             commands::clear_transfer_history,
+            commands::get_incomplete_transfers,
+            commands::discard_incomplete_transfer,
             commands::take_pending_send_paths,
             commands::get_local_ips,
             commands::connect_direct_ip,
@@ -787,6 +887,10 @@ pub fn run() {
             commands::add_web_drop_files,
             commands::get_web_drop_devices,
             commands::respond_web_drop_device,
+            commands::set_web_drop_clipboard,
+            commands::get_web_drop_clipboard,
+            commands::get_web_drop_remembered_devices,
+            commands::revoke_web_drop_remembered_device,
             commands::check_github_update,
             commands::download_github_update,
             commands::push_self_update,

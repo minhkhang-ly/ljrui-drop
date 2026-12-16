@@ -235,6 +235,174 @@ impl PlatformProvider for WindowsPlatform {
         let stdout = String::from_utf8_lossy(&output.stdout);
         parse_net_adapter_json(&stdout)
     }
+
+    fn capture_primary_screen_rgba(&self) -> Result<(u32, u32, Vec<u8>), PlatformError> {
+        capture_primary_screen_gdi()
+    }
+}
+
+#[repr(C)]
+struct BitmapInfoHeader {
+    bi_size: u32,
+    bi_width: i32,
+    bi_height: i32,
+    bi_planes: u16,
+    bi_bit_count: u16,
+    bi_compression: u32,
+    bi_size_image: u32,
+    bi_x_pels_per_meter: i32,
+    bi_y_pels_per_meter: i32,
+    bi_clr_used: u32,
+    bi_clr_important: u32,
+}
+
+#[repr(C)]
+struct BitmapInfo {
+    bmi_header: BitmapInfoHeader,
+    bmi_colors: [u32; 1],
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn GetSystemMetrics(n_index: i32) -> i32;
+    fn GetDC(h_wnd: isize) -> isize;
+    fn ReleaseDC(h_wnd: isize, h_dc: isize) -> i32;
+}
+
+#[link(name = "gdi32")]
+extern "system" {
+    fn CreateCompatibleDC(hdc: isize) -> isize;
+    fn CreateCompatibleBitmap(hdc: isize, cx: i32, cy: i32) -> isize;
+    fn SelectObject(hdc: isize, h: isize) -> isize;
+    fn BitBlt(
+        hdc: isize,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        hdc_src: isize,
+        x1: i32,
+        y1: i32,
+        rop: u32,
+    ) -> i32;
+    fn GetDIBits(
+        hdc: isize,
+        hbm: isize,
+        start: u32,
+        c_lines: u32,
+        lpv_bits: *mut u8,
+        lpbmi: *mut BitmapInfo,
+        usage: u32,
+    ) -> i32;
+    fn DeleteObject(ho: isize) -> i32;
+    fn DeleteDC(hdc: isize) -> i32;
+}
+
+fn capture_primary_screen_gdi() -> Result<(u32, u32, Vec<u8>), PlatformError> {
+    const SM_CXSCREEN: i32 = 0;
+    const SM_CYSCREEN: i32 = 1;
+    const SRCCOPY: u32 = 0x00CC_0020;
+    const CAPTUREBLT: u32 = 0x4000_0000;
+    const BI_RGB: u32 = 0;
+    const DIB_RGB_COLORS: u32 = 0;
+
+    unsafe {
+        let width = GetSystemMetrics(SM_CXSCREEN);
+        let height = GetSystemMetrics(SM_CYSCREEN);
+        if width <= 0 || height <= 0 {
+            return Err(PlatformError::OsIntegration(
+                "Không lấy được kích thước màn hình chính".to_string(),
+            ));
+        }
+
+        let screen_dc = GetDC(0);
+        if screen_dc == 0 {
+            return Err(PlatformError::OsIntegration(
+                "GetDC(0) thất bại khi chụp màn hình".to_string(),
+            ));
+        }
+
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        if mem_dc == 0 {
+            ReleaseDC(0, screen_dc);
+            return Err(PlatformError::OsIntegration(
+                "CreateCompatibleDC thất bại".to_string(),
+            ));
+        }
+
+        let bitmap = CreateCompatibleBitmap(screen_dc, width, height);
+        if bitmap == 0 {
+            DeleteDC(mem_dc);
+            ReleaseDC(0, screen_dc);
+            return Err(PlatformError::OsIntegration(
+                "CreateCompatibleBitmap thất bại".to_string(),
+            ));
+        }
+
+        let prev_obj = SelectObject(mem_dc, bitmap);
+        let blt_ok = BitBlt(
+            mem_dc,
+            0,
+            0,
+            width,
+            height,
+            screen_dc,
+            0,
+            0,
+            SRCCOPY | CAPTUREBLT,
+        );
+
+        let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
+        let mut bmi = BitmapInfo {
+            bmi_header: BitmapInfoHeader {
+                bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                bi_width: width,
+                bi_height: -height, // top-down scanlines
+                bi_planes: 1,
+                bi_bit_count: 32,
+                bi_compression: BI_RGB,
+                bi_size_image: 0,
+                bi_x_pels_per_meter: 0,
+                bi_y_pels_per_meter: 0,
+                bi_clr_used: 0,
+                bi_clr_important: 0,
+            },
+            bmi_colors: [0],
+        };
+
+        let lines = if blt_ok != 0 {
+            GetDIBits(
+                mem_dc,
+                bitmap,
+                0,
+                height as u32,
+                rgba.as_mut_ptr(),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            )
+        } else {
+            0
+        };
+
+        SelectObject(mem_dc, prev_obj);
+        DeleteObject(bitmap);
+        DeleteDC(mem_dc);
+        ReleaseDC(0, screen_dc);
+
+        if blt_ok == 0 || lines == 0 {
+            return Err(PlatformError::OsIntegration(
+                "BitBlt/GetDIBits thất bại khi chụp màn hình".to_string(),
+            ));
+        }
+
+        // Convert BGRA (Windows DIB) -> RGBA with opaque alpha
+        for px in rgba.chunks_exact_mut(4) {
+            px.swap(0, 2);
+            px[3] = 255;
+        }
+
+        Ok((width as u32, height as u32, rgba))
+    }
 }
 
 #[derive(Debug, Deserialize)]

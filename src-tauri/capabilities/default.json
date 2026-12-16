@@ -12,6 +12,7 @@
     "core:window:allow-close",
     "core:window:allow-hide",
     "dialog:default",
+    "drag:default",
     "notification:default"
   ]
 }

@@ -19,13 +19,14 @@ import {
 
 interface Props {
   items: ClipboardHistoryItem[];
-  selectedPeer: PeerInfo | null;
+  selectedPeers: PeerInfo[];
   onRestore: (id: string) => Promise<void>;
   onResend: (id: string) => Promise<void>;
   onClear: () => Promise<void>;
 }
 
-export function ClipboardView({ items, selectedPeer, onRestore, onResend, onClear }: Props) {
+export function ClipboardView({ items, selectedPeers, onRestore, onResend, onClear }: Props) {
+  const onlinePeers = selectedPeers.filter((p) => p.online);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [sendingId, setSendingId] = useState<string | null>(null);
   const [clearing, setClearing] = useState(false);
@@ -165,17 +166,19 @@ export function ClipboardView({ items, selectedPeer, onRestore, onResend, onClea
                   </button>
                   <button
                     type="button"
-                    disabled={!selectedPeer?.online || sendingId === item.id}
+                    disabled={onlinePeers.length === 0 || sendingId === item.id}
                     onClick={() => handleResend(item.id)}
                     title={
-                      selectedPeer?.online
-                        ? `Gửi lại tới ${selectedPeer.device_name}`
-                        : "Chọn thiết bị trực tuyến để gửi lại"
+                      onlinePeers.length === 1
+                        ? `Gửi lại tới ${onlinePeers[0].device_name}`
+                        : onlinePeers.length > 1
+                          ? `Gửi lại tới ${onlinePeers.length} máy`
+                          : "Chọn thiết bị trực tuyến để gửi lại"
                     }
                     className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-cyan-500/15 px-2.5 py-1.5 text-xs font-medium text-cyan-200 transition hover:bg-cyan-500/25 disabled:cursor-not-allowed disabled:opacity-40"
                   >
                     <Send className="h-3.5 w-3.5" />
-                    Gửi
+                    {onlinePeers.length > 1 ? `Gửi (${onlinePeers.length})` : "Gửi"}
                   </button>
                 </div>
               </div>

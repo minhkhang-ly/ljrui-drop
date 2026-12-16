@@ -4,22 +4,27 @@ import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   Check,
+  Clipboard,
   Clock,
   Copy,
   FilePlus,
   QrCode,
   RefreshCw,
+  Send,
   ShieldAlert,
   ShieldCheck,
   Smartphone,
+  Trash2,
   UploadCloud,
   X,
 } from "lucide-react";
 import {
   formatBytes,
+  formatTimestamp,
   type WebDropDeviceRequest,
   type WebDropFile,
   type WebDropReceivedNotice,
+  type WebDropRememberedDevice,
   type WebDropSessionInfo,
 } from "../types";
 
@@ -39,7 +44,10 @@ export function WebDropModal({ onClose, onNotify }: Props) {
   const [session, setSession] = useState<WebDropSessionInfo | null>(null);
   const [files, setFiles] = useState<WebDropFile[]>([]);
   const [devices, setDevices] = useState<WebDropDeviceRequest[]>([]);
+  const [rememberedDevices, setRememberedDevices] = useState<WebDropRememberedDevice[]>([]);
   const [received, setReceived] = useState<WebDropReceivedNotice[]>([]);
+  const [clipText, setClipText] = useState("");
+  const [sendingClip, setSendingClip] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
@@ -57,6 +65,12 @@ export function WebDropModal({ onClose, onNotify }: Props) {
       });
       setSession(info);
       setFiles(info.files);
+      const [clipInit, remList] = await Promise.all([
+        invoke<string>("get_web_drop_clipboard").catch(() => ""),
+        invoke<WebDropRememberedDevice[]>("get_web_drop_remembered_devices").catch(() => []),
+      ]);
+      if (clipInit) setClipText(clipInit);
+      setRememberedDevices(remList);
       const nowSecs = Math.floor(Date.now() / 1000);
       setRemainingSecs(Math.max(0, info.expires_at - nowSecs));
       setLoading(false);
@@ -85,6 +99,15 @@ export function WebDropModal({ onClose, onNotify }: Props) {
       unsubs.push(
         await listen<WebDropDeviceRequest[]>("ljruidrop://web-drop-devices", (e) => {
           setDevices(e.payload);
+          void invoke<WebDropRememberedDevice[]>("get_web_drop_remembered_devices")
+            .then(setRememberedDevices)
+            .catch(() => {});
+        }),
+      );
+      unsubs.push(
+        await listen<string>("ljruidrop://web-drop-clipboard", (e) => {
+          setClipText(e.payload);
+          onNotify("Web Drop: Đã nhận Clipboard mới từ điện thoại");
         }),
       );
       unsubs.push(
@@ -159,6 +182,31 @@ export function WebDropModal({ onClose, onNotify }: Props) {
       setTimeout(() => setCopied(false), 1800);
     } catch {
       onNotify("Không thể copy URL", "error");
+    }
+  }
+
+  async function handlePushClipboard() {
+    if (expired || sendingClip) return;
+    setSendingClip(true);
+    try {
+      await invoke("set_web_drop_clipboard", { text: clipText });
+      onNotify("Đã cập nhật Clipboard cho trang Web Drop điện thoại");
+    } catch (err) {
+      onNotify(`Lỗi cập nhật Clipboard: ${String(err)}`, "error");
+    } finally {
+      setSendingClip(false);
+    }
+  }
+
+  async function handleRevokeRemembered(browserId: string) {
+    try {
+      const next = await invoke<WebDropRememberedDevice[]>("revoke_web_drop_remembered_device", {
+        browserId,
+      });
+      setRememberedDevices(next);
+      onNotify("Đã thu hồi quyền ghi nhớ 24h của trình duyệt");
+    } catch (err) {
+      onNotify(`Lỗi thu hồi: ${String(err)}`, "error");
     }
   }
 
@@ -355,6 +403,56 @@ export function WebDropModal({ onClose, onNotify }: Props) {
                         </div>
                       </div>
                     )}
+
+                    {/* 24h Remembered Browsers */}
+                    <div className="mt-3 w-full rounded-xl border border-slate-800/80 bg-[#0B101D]/70 p-2.5 text-left">
+                      <div className="mb-1.5 flex items-center justify-between">
+                        <p className="flex items-center gap-1 text-[10px] font-semibold tracking-wider text-slate-400 uppercase">
+                          <ShieldCheck className="h-3 w-3 text-cyan-400" />
+                          Trình duyệt ghi nhớ 24h ({rememberedDevices.length})
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void invoke<WebDropRememberedDevice[]>("get_web_drop_remembered_devices")
+                              .then(setRememberedDevices)
+                              .catch(() => {})
+                          }
+                          className="cursor-pointer text-[10px] text-cyan-300 hover:underline"
+                        >
+                          Làm mới
+                        </button>
+                      </div>
+                      {rememberedDevices.length === 0 ? (
+                        <p className="text-[11px] text-slate-500">
+                          Chưa có trình duyệt nào được ghi nhớ 24h.
+                        </p>
+                      ) : (
+                        <div className="max-h-24 space-y-1 overflow-y-auto">
+                          {rememberedDevices.map((rem) => (
+                            <div
+                              key={rem.browser_id}
+                              className="flex items-center justify-between gap-2 text-[11px]"
+                            >
+                              <span className="truncate text-slate-300">
+                                {rem.device_label}{" "}
+                                <span className="text-[10px] text-slate-500">
+                                  (đến {formatTimestamp(rem.expires_at)})
+                                </span>
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => handleRevokeRemembered(rem.browser_id)}
+                                className="inline-flex shrink-0 cursor-pointer items-center gap-0.5 text-[10px] text-rose-400 hover:underline"
+                              >
+                                <Trash2 className="h-3 w-3" />
+                                Thu hồi
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
                   </div>
 
                   {/* Right: Shared files & Live mobile uploads */}
@@ -394,6 +492,33 @@ export function WebDropModal({ onClose, onNotify }: Props) {
                           ))}
                         </div>
                       )}
+                    </div>
+
+                    <div className="rounded-2xl border border-slate-800/90 bg-[#060911]/80 p-3.5">
+                      <div className="mb-2 flex items-center justify-between gap-2">
+                        <span className="flex items-center gap-1.5 text-xs font-semibold text-white">
+                          <Clipboard className="h-3.5 w-3.5 text-[#00D4FF]" />
+                          Clipboard 2 chiều (PC ↔ Điện thoại)
+                        </span>
+                      </div>
+                      <textarea
+                        value={clipText}
+                        onChange={(e) => setClipText(e.target.value)}
+                        placeholder="Nhập hoặc dán text để đẩy xuống điện thoại..."
+                        rows={2}
+                        className="w-full resize-none rounded-xl border border-slate-800 bg-[#0B101D] p-2.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-[#00D4FF] focus:outline-none"
+                      />
+                      <div className="mt-2 flex justify-end">
+                        <button
+                          type="button"
+                          disabled={expired || sendingClip}
+                          onClick={handlePushClipboard}
+                          className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-cyan-500/15 px-3 py-1.5 text-[11px] font-semibold text-cyan-200 transition hover:bg-cyan-500/25 disabled:opacity-40"
+                        >
+                          <Send className="h-3 w-3" />
+                          Đẩy xuống trang Web Drop
+                        </button>
+                      </div>
                     </div>
 
                     <div className="flex-1 rounded-2xl border border-slate-800/90 bg-[#060911]/80 p-3.5">

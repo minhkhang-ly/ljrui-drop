@@ -6,15 +6,20 @@ use crate::state::{
     ClipboardHistoryItemDto, DeviceInfo, LicenseStatus,
 };
 use crate::web_drop::{
-    start_web_drop_server, WebDropDeviceRequest, WebDropFile, WebDropSessionInfo,
+    load_remembered_devices, revoke_remembered_browser, start_web_drop_server,
+    WebDropDeviceRequest, WebDropFile, WebDropRememberedDevice, WebDropSessionInfo,
     DEFAULT_WEB_DROP_PORT, WEB_DROP_TTL_SECS,
 };
 use crate::{seed_clipboard_hash, send_desktop_notification, show_main_window, AppUpdateReadyPayload};
 use base64::Engine as _;
 use core_crypto::license::verify_license;
-use core_crypto::sha256_file_hex;
-use core_transfer::discovery::{list_local_lan_ips, PeerInfo};
-use core_transfer::engine::{SecurityShieldStats, TransferHistoryItem};
+use core_crypto::{derive_room_psk, network_psk_fingerprint, sha256_file_hex};
+use core_transfer::discovery::{list_local_lan_ips, now_unix, PeerInfo};
+use core_transfer::engine::{
+    IncompleteTransferInfo, SecurityShieldStats, TransferDirection, TransferHistoryItem,
+    TransferStatus,
+};
+use core_transfer::pairing::TrustedPeer;
 use platform_bridge::{LanLinkInfo, PlatformProvider};
 use std::fs;
 #[cfg(target_os = "windows")]
@@ -89,7 +94,40 @@ pub fn get_peers(state: State<'_, AppState>) -> Vec<PeerInfo> {
 
 #[tauri::command]
 pub fn set_selected_peer(peer_id: Option<String>, state: State<'_, AppState>) {
-    *state.selected_peer_id.write().unwrap() = peer_id;
+    *state.selected_peer_id.write().unwrap() = peer_id.clone();
+    let mut targets = state.selected_target_ids.write().unwrap();
+    if let Some(id) = peer_id {
+        if targets.is_empty() {
+            *targets = vec![id];
+        }
+    } else {
+        targets.clear();
+    }
+}
+
+#[tauri::command]
+pub fn set_selected_peers(peer_ids: Vec<String>, state: State<'_, AppState>) {
+    *state.selected_peer_id.write().unwrap() = peer_ids.first().cloned();
+    *state.selected_target_ids.write().unwrap() = peer_ids;
+}
+
+#[tauri::command]
+pub fn get_trusted_peers(state: State<'_, AppState>) -> Vec<TrustedPeer> {
+    state.engine.list_trusted_peers()
+}
+
+#[tauri::command]
+pub fn trust_peer_direct(peer_id: String, state: State<'_, AppState>) -> Result<(), String> {
+    state
+        .engine
+        .trust_peer_direct(&peer_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn remove_trusted_peer(device_id: String, state: State<'_, AppState>) -> Vec<TrustedPeer> {
+    state.engine.remove_trusted_peer(&device_id);
+    state.engine.list_trusted_peers()
 }
 
 #[tauri::command]
@@ -341,6 +379,19 @@ pub fn update_settings(
         seed_clipboard_hash(&state);
     }
 
+    if settings.room_passphrase != prev.room_passphrase {
+        let new_psk = derive_room_psk(&settings.room_passphrase);
+        state.engine.set_psk(new_psk);
+        let fp = network_psk_fingerprint(&new_psk);
+        let _ = app.emit("ljruidrop://network-fingerprint-updated", fp);
+    }
+
+    if settings.strict_tofu != prev.strict_tofu {
+        state
+            .engine
+            .set_auto_trust_psk_peers(!settings.strict_tofu);
+    }
+
     state.save_settings(&settings)?;
     *state.settings.write().unwrap() = settings.clone();
     let _ = app.emit("ljruidrop://settings-updated", settings.clone());
@@ -470,6 +521,32 @@ pub fn clear_transfer_history(
 }
 
 #[tauri::command]
+pub async fn get_incomplete_transfers(
+    state: State<'_, AppState>,
+) -> Result<Vec<IncompleteTransferInfo>, String> {
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || engine.list_incomplete_transfers())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn discard_incomplete_transfer(
+    checkpoint_path: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<IncompleteTransferInfo>, String> {
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || -> Result<Vec<IncompleteTransferInfo>, String> {
+        engine
+            .discard_incomplete_transfer(Path::new(&checkpoint_path))
+            .map_err(|e| e.to_string())?;
+        Ok(engine.list_incomplete_transfers())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub fn take_pending_send_paths(state: State<'_, AppState>) -> Vec<String> {
     let mut guard = state.pending_send_paths.lock().unwrap();
     std::mem::take(&mut *guard)
@@ -568,15 +645,77 @@ pub async fn start_web_drop(
         let _ = app_exp.emit("ljruidrop://web-drop-expired", true);
     });
 
+    let app_clip = app.clone();
+    let on_clipboard_from_mobile = Arc::new(move |text: String| {
+        if let Some(st) = app_clip.try_state::<AppState>() {
+            let bytes = text.as_bytes().to_vec();
+            *st.last_clipboard_hash.lock().unwrap() =
+                Some(clipboard_payload_hash("text/plain", &bytes));
+            let updated_ring = st.clipboard_history.record(
+                "received",
+                Some("Web Drop (Clipboard)".to_string()),
+                "text/plain".to_string(),
+                bytes.clone(),
+            );
+            let _ = app_clip.emit("ljruidrop://clipboard-history-updated", updated_ring);
+
+            let preview: String = text.chars().take(60).collect();
+            let hist_item = TransferHistoryItem {
+                id: uuid::Uuid::new_v4().to_string(),
+                direction: TransferDirection::Receive,
+                peer_name: "Web Drop (Clipboard)".to_string(),
+                file_name: format!("Clipboard: {}", preview),
+                file_count: 1,
+                total_bytes: bytes.len() as u64,
+                avg_speed_mbps: 0.0,
+                verified_blake3: true,
+                status: TransferStatus::Completed,
+                timestamp: now_unix(),
+                saved_paths: Vec::new(),
+                is_clipboard: true,
+                quick_text: Some(text.clone()),
+            };
+            let updated_hist = st.push_history(hist_item);
+            let _ = app_clip.emit("ljruidrop://history-updated", updated_hist);
+        }
+
+        let text_for_os = text.clone();
+        std::thread::spawn(move || {
+            let _ = write_clipboard_payload("text/plain", text_for_os.as_bytes());
+        });
+
+        let preview_notif: String = text.chars().take(100).collect();
+        send_desktop_notification(
+            &app_clip,
+            "Web Drop — Clipboard từ điện thoại",
+            &preview_notif,
+            true,
+        );
+        let _ = app_clip.emit("ljruidrop://web-drop-clipboard", text);
+    });
+
+    let initial_clipboard_text = tokio::task::spawn_blocking(|| {
+        read_clipboard_payload()
+            .ok()
+            .filter(|(mime, _)| mime == "text/plain")
+            .map(|(_, data)| String::from_utf8_lossy(&data).to_string())
+            .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default();
+
     let handle = start_web_drop_server(
         lan_ip,
         DEFAULT_WEB_DROP_PORT,
+        state.app_data_dir.clone(),
         download_dir,
         organize_by_date,
         shared_paths,
+        initial_clipboard_text,
         WEB_DROP_TTL_SECS,
         on_uploaded,
         on_devices_changed,
+        on_clipboard_from_mobile,
         on_expired,
     )
     .await?;
@@ -626,6 +765,43 @@ pub async fn respond_web_drop_device(
         return Err("Phiên Web Drop chưa được khởi động".to_string());
     };
     Ok(handle.set_device_approval(&device_key, approve))
+}
+
+#[tauri::command]
+pub async fn set_web_drop_clipboard(
+    text: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let guard = state.web_drop.lock().await;
+    let Some(handle) = guard.as_ref() else {
+        return Err("Phiên Web Drop chưa được khởi động".to_string());
+    };
+    handle.set_clipboard_text(text);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn get_web_drop_clipboard(state: State<'_, AppState>) -> Result<String, String> {
+    let guard = state.web_drop.lock().await;
+    Ok(guard
+        .as_ref()
+        .map(|h| h.get_clipboard_text())
+        .unwrap_or_default())
+}
+
+#[tauri::command]
+pub fn get_web_drop_remembered_devices(
+    state: State<'_, AppState>,
+) -> Vec<WebDropRememberedDevice> {
+    load_remembered_devices(&state.app_data_dir)
+}
+
+#[tauri::command]
+pub fn revoke_web_drop_remembered_device(
+    browser_id: String,
+    state: State<'_, AppState>,
+) -> Vec<WebDropRememberedDevice> {
+    revoke_remembered_browser(&state.app_data_dir, &browser_id)
 }
 
 #[tauri::command]

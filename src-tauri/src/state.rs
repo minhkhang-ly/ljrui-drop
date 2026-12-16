@@ -1,7 +1,7 @@
 use crate::web_drop::WebDropHandle;
 use arboard::{Clipboard, ImageData};
 use base64::Engine as _;
-use core_crypto::{network_psk_fingerprint, EMBEDDED_NETWORK_PSK};
+use core_crypto::{derive_room_psk, network_psk_fingerprint};
 use core_transfer::discovery::now_unix;
 use core_transfer::engine::{TransferEngine, TransferHistoryItem};
 use platform_bridge::{native_platform, NativePlatform, PlatformProvider};
@@ -45,6 +45,10 @@ pub struct AppSettings {
     pub hot_drop_dir: String,
     #[serde(default = "default_true")]
     pub onboarding_completed: bool,
+    #[serde(default)]
+    pub room_passphrase: String,
+    #[serde(default)]
+    pub strict_tofu: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -217,6 +221,7 @@ fn is_hot_drop_ignored(path: &Path) -> bool {
         || lower.ends_with(".temp")
         || lower.ends_with(".crdownload")
         || lower.ends_with(".download")
+        || lower.ends_with(".ljruipart")
         || lower.ends_with(".ljruidrop.meta")
         || lower == "desktop.ini"
         || lower == "thumbs.db"
@@ -344,6 +349,7 @@ pub struct AppState {
     pub pending_send_paths: Mutex<Vec<String>>,
     pub last_clipboard_hash: Arc<Mutex<Option<[u8; 32]>>>,
     pub selected_peer_id: RwLock<Option<String>>,
+    pub selected_target_ids: RwLock<Vec<String>>,
     pub web_drop: tokio::sync::Mutex<Option<WebDropHandle>>,
 }
 
@@ -396,6 +402,8 @@ impl AppState {
             hot_drop_enabled: false,
             hot_drop_dir: default_hot_drop,
             onboarding_completed: false,
+            room_passphrase: String::new(),
+            strict_tofu: false,
         }
     }
 
@@ -440,16 +448,29 @@ impl AppState {
     }
 
     pub fn resolve_target_peer_id(&self) -> Option<String> {
+        self.resolve_target_peer_ids().into_iter().next()
+    }
+
+    pub fn resolve_target_peer_ids(&self) -> Vec<String> {
         let peers = self.engine.list_peers();
+        let selected_list = self.selected_target_ids.read().unwrap().clone();
+        let mut resolved: Vec<String> = selected_list
+            .into_iter()
+            .filter(|id| peers.iter().any(|p| p.device_id == *id && p.online))
+            .collect();
+        if !resolved.is_empty() {
+            return resolved;
+        }
         if let Some(selected) = self.selected_peer_id.read().unwrap().clone() {
             if peers.iter().any(|p| p.device_id == selected && p.online) {
-                return Some(selected);
+                resolved.push(selected);
+                return resolved;
             }
         }
-        peers
-            .into_iter()
-            .find(|p| p.online && p.is_trusted)
-            .map(|p| p.device_id)
+        if let Some(first) = peers.into_iter().find(|p| p.online && p.is_trusted) {
+            resolved.push(first.device_id);
+        }
+        resolved
     }
 
     pub fn check_license(&self) -> LicenseStatus {
@@ -457,7 +478,9 @@ impl AppState {
             .platform
             .get_hwid()
             .unwrap_or_else(|_| "LD-UNAVAILABLE".to_string());
-        let network_fingerprint = network_psk_fingerprint(&EMBEDDED_NETWORK_PSK);
+        let passphrase = self.settings.read().unwrap().room_passphrase.clone();
+        let psk = derive_room_psk(&passphrase);
+        let network_fingerprint = network_psk_fingerprint(&psk);
 
         LicenseStatus {
             is_licensed: true,
@@ -485,23 +508,29 @@ pub fn clipboard_payload_hash(mime: &str, data: &[u8]) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
+/// Encodes an RGBA8 image buffer into PNG bytes.
+pub fn encode_rgba_to_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    let mut png_bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png_bytes, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder
+            .write_header()
+            .map_err(|e| format!("Lỗi mã hóa ảnh PNG: {}", e))?;
+        writer
+            .write_image_data(rgba)
+            .map_err(|e| format!("Lỗi ghi dữ liệu ảnh PNG: {}", e))?;
+    }
+    Ok(png_bytes)
+}
+
 /// Reads either an image (encoded as PNG) or UTF-8 text from the OS clipboard.
 pub fn read_clipboard_payload() -> Result<(String, Vec<u8>), String> {
     let mut cb = Clipboard::new().map_err(|e| format!("Không thể truy cập Clipboard: {}", e))?;
 
     if let Ok(img) = cb.get_image() {
-        let mut png_bytes = Vec::new();
-        {
-            let mut encoder = png::Encoder::new(&mut png_bytes, img.width as u32, img.height as u32);
-            encoder.set_color(png::ColorType::Rgba);
-            encoder.set_depth(png::BitDepth::Eight);
-            let mut writer = encoder
-                .write_header()
-                .map_err(|e| format!("Lỗi mã hóa ảnh PNG: {}", e))?;
-            writer
-                .write_image_data(&img.bytes)
-                .map_err(|e| format!("Lỗi ghi dữ liệu ảnh PNG: {}", e))?;
-        }
+        let png_bytes = encode_rgba_to_png(img.width as u32, img.height as u32, &img.bytes)?;
         return Ok(("image/png".to_string(), png_bytes));
     }
 

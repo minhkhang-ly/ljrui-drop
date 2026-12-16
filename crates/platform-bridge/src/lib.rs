@@ -99,6 +99,7 @@ pub trait PlatformProvider: Send + Sync {
     fn check_firewall_ready(&self) -> bool;
     fn ensure_firewall_rules(&self) -> Result<bool, PlatformError>;
     fn get_lan_link_info(&self) -> Option<LanLinkInfo>;
+    fn capture_primary_screen_rgba(&self) -> Result<(u32, u32, Vec<u8>), PlatformError>;
 }
 
 /// Formats a 32-byte BLAKE3 hash into `LD-XXXX-XXXX-XXXX-XXXX` (uppercase hex).
