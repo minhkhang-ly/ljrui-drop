@@ -35,6 +35,8 @@ pub fn should_bypass_lz4(path: &Path) -> bool {
 }
 
 pub const CHUNK_SIZE: usize = 4 * 1024 * 1024; // 4 MB
+pub const DELTA_SYNC_THRESHOLD: u64 = 32 * 1024 * 1024; // 32 MB
+pub const SMALL_FILE_PRIORITY_BYTES: u64 = 8 * 1024 * 1024; // 8 MB
 pub const PARALLEL_THRESHOLD: u64 = 16 * 1024 * 1024; // 16 MB
 pub const MAX_PARALLEL_STREAMS: usize = 8;
 pub const DEFAULT_PARALLEL_STREAMS: u8 = 4;
@@ -52,6 +54,12 @@ pub struct FileOffer {
     pub relative_path: String,
     pub size: u64,
     pub total_chunks: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeltaBlockHash {
+    pub block_index: u32,
+    pub blake3_hex: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -98,6 +106,20 @@ pub enum WireMessage {
         sync_pair_id: Option<String>,
         #[serde(default)]
         sync_base_hash: Option<String>,
+        #[serde(default)]
+        delta_reuse_chunks: Vec<u32>,
+    },
+    DeltaManifestRequest {
+        pair_id: String,
+        sender_device_id: String,
+        relative_path: String,
+        file_size: u64,
+        block_size: u32,
+    },
+    DeltaManifestResponse {
+        exists: bool,
+        file_size: u64,
+        blocks: Vec<DeltaBlockHash>,
     },
     TransferAccept {
         transfer_id: String,

@@ -747,7 +747,7 @@ dependencies = [
 
 [[package]]
 name = "core-crypto"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "aes-gcm",
  "blake3",
@@ -817,7 +817,7 @@ dependencies = [
 
 [[package]]
 name = "core-transfer"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "blake3",
  "core-crypto",
@@ -2390,7 +2390,7 @@ dependencies = [
 
 [[package]]
 name = "keygen-cli"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "clap",
  "core-crypto",
@@ -2482,7 +2482,7 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "ljruidrop"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -3224,7 +3224,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "platform-bridge"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "blake3",
  "dirs 5.0.1",

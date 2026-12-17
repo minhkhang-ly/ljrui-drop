@@ -239,6 +239,38 @@ impl PlatformProvider for WindowsPlatform {
     fn capture_primary_screen_rgba(&self) -> Result<(u32, u32, Vec<u8>), PlatformError> {
         capture_primary_screen_gdi()
     }
+
+    fn available_disk_bytes(&self, path: &Path) -> Option<u64> {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetDiskFreeSpaceExW(
+                lp_directory_name: *const u16,
+                lp_free_bytes_available_to_caller: *mut u64,
+                lp_total_number_of_bytes: *mut u64,
+                lp_total_number_of_free_bytes: *mut u64,
+            ) -> i32;
+        }
+        let target = if path.exists() {
+            path.to_path_buf()
+        } else {
+            path.parent()?.to_path_buf()
+        };
+        let mut wide: Vec<u16> = target.as_os_str().encode_wide().collect();
+        wide.push(0);
+        let mut free_avail: u64 = 0;
+        let mut total: u64 = 0;
+        let mut total_free: u64 = 0;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut free_avail,
+                &mut total,
+                &mut total_free,
+            )
+        };
+        (ok != 0).then_some(free_avail)
+    }
 }
 
 #[repr(C)]

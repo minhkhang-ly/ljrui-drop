@@ -2,6 +2,7 @@ use crate::state::SyncPairConfig;
 use core_transfer::discovery::now_unix;
 use core_transfer::engine::{compute_file_blake3, SyncTargetHandler, TransferEngine};
 use core_transfer::sanitize::sanitize_relative_path;
+use platform_bridge::{NativePlatform, PlatformProvider};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
@@ -189,16 +190,33 @@ pub struct SyncRuntime {
     activity_logs: RwLock<VecDeque<SyncActivityLog>>,
     on_activity: RwLock<Option<Arc<dyn Fn(Vec<SyncActivityLog>) + Send + Sync>>>,
     engine: TransferEngine,
+    platform: NativePlatform,
 }
 
 impl SyncRuntime {
-    pub fn new(initial_pairs: Vec<SyncPairConfig>, engine: TransferEngine) -> Self {
+    pub fn new(
+        initial_pairs: Vec<SyncPairConfig>,
+        engine: TransferEngine,
+        platform: NativePlatform,
+    ) -> Self {
         Self {
             pairs: RwLock::new(initial_pairs),
             tracker: Mutex::new(SyncStateTracker::default()),
             activity_logs: RwLock::new(VecDeque::with_capacity(MAX_SYNC_ACTIVITY_LOGS)),
             on_activity: RwLock::new(None),
             engine,
+            platform,
+        }
+    }
+
+    fn has_enough_disk_space(&self, dir: &Path, min_free_gb: u64) -> bool {
+        if min_free_gb == 0 {
+            return true;
+        }
+        let min_bytes = min_free_gb.saturating_mul(1024 * 1024 * 1024);
+        match self.platform.available_disk_bytes(dir) {
+            Some(avail) => avail >= min_bytes,
+            None => true,
         }
     }
 
@@ -262,6 +280,9 @@ impl SyncRuntime {
         let mut dispatched = 0usize;
 
         for pair in pairs {
+            if pair.sync_mode == "pull_only" {
+                continue;
+            }
             let Some(peer) = online_peers
                 .iter()
                 .find(|p| p.device_id == pair.peer_id && p.online && p.is_trusted)
@@ -348,14 +369,30 @@ impl SyncTargetHandler for SyncRuntime {
         rel_path: &str,
         _base_hash_hex: Option<&str>,
     ) -> Option<PathBuf> {
-        let guard = self.pairs.read().unwrap();
-        let pair = guard
-            .iter()
-            .find(|p| p.enabled && p.id == pair_id && p.peer_id == peer_id)?;
+        let pair = {
+            let guard = self.pairs.read().unwrap();
+            guard
+                .iter()
+                .find(|p| p.enabled && p.id == pair_id && p.peer_id == peer_id)
+                .cloned()
+        }?;
+        if pair.sync_mode == "push_only" {
+            return None;
+        }
         if is_sync_ignored(rel_path, &pair.ignore_patterns) {
             return None;
         }
-        Some(PathBuf::from(&pair.local_dir).join(rel_path))
+        let local_root = PathBuf::from(&pair.local_dir);
+        if !self.has_enough_disk_space(&local_root, pair.min_free_disk_gb) {
+            self.record_activity(
+                pair_id,
+                "conflict",
+                rel_path,
+                format!("Tạm dừng nhận: ổ đĩa trống dưới {} GB", pair.min_free_disk_gb),
+            );
+            return None;
+        }
+        Some(local_root.join(rel_path))
     }
 
     fn on_sync_file_received(
@@ -364,6 +401,7 @@ impl SyncTargetHandler for SyncRuntime {
         rel_path: &str,
         _dest_path: &Path,
         blake3_hash: [u8; 32],
+        delta_saved_bytes: u64,
     ) {
         {
             let mut tracker = self.tracker.lock().unwrap();
@@ -377,12 +415,22 @@ impl SyncTargetHandler for SyncRuntime {
             .find(|p| p.id == pair_id)
             .map(|p| p.peer_name.clone())
             .unwrap_or_else(|| "Peer".to_string());
-        self.record_activity(
-            pair_id,
-            "received",
-            rel_path,
-            format!("Đã nhận từ {}", peer_name),
-        );
+        if delta_saved_bytes > 0 {
+            let saved_mb = delta_saved_bytes as f64 / (1024.0 * 1024.0);
+            self.record_activity(
+                pair_id,
+                "delta",
+                rel_path,
+                format!("Delta tiết kiệm {:.1} MB từ {}", saved_mb, peer_name),
+            );
+        } else {
+            self.record_activity(
+                pair_id,
+                "received",
+                rel_path,
+                format!("Đã nhận từ {}", peer_name),
+            );
+        }
     }
 
     fn on_sync_conflict(&self, pair_id: &str, rel_path: &str, backup_path: &Path) {
@@ -406,7 +454,13 @@ impl SyncTargetHandler for SyncRuntime {
             let guard = self.pairs.read().unwrap();
             guard
                 .iter()
-                .find(|p| p.enabled && p.sync_deletes && p.id == pair_id && p.peer_id == peer_id)
+                .find(|p| {
+                    p.enabled
+                        && p.sync_deletes
+                        && p.sync_mode != "push_only"
+                        && p.id == pair_id
+                        && p.peer_id == peer_id
+                })
                 .cloned()
         };
         let Some(pair) = pair_opt else {
@@ -468,6 +522,8 @@ mod tests {
             enabled: true,
             ignore_patterns: default_sync_ignores(),
             sync_deletes: true,
+            sync_mode: "bidirectional".to_string(),
+            min_free_disk_gb: 2,
         };
 
         let mut tracker = SyncStateTracker::default();
@@ -514,6 +570,66 @@ mod tests {
         let echo_del_scan = tracker.scan_pair(&pair, false);
         assert!(echo_del_scan.deleted_paths.is_empty());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sync_runtime_enforces_push_only_and_pull_only_modes() {
+        let dir = std::env::temp_dir().join(format!("ljruidrop_syncmode_{}", Uuid::new_v4()));
+        let sync_dir = dir.join("sync");
+        fs::create_dir_all(&sync_dir).unwrap();
+
+        let mut cfg = core_transfer::engine::EngineConfig::new(
+            "SyncModeTest".into(),
+            dir.join("data"),
+            dir.join("dl"),
+        );
+        cfg.tcp_port = 0;
+        cfg.enable_discovery = false;
+        let engine = TransferEngine::start(cfg).await.unwrap();
+
+        let push_pair = SyncPairConfig {
+            id: "push-1".into(),
+            local_dir: sync_dir.to_string_lossy().to_string(),
+            peer_id: "peer-x".into(),
+            peer_name: "PeerX".into(),
+            enabled: true,
+            ignore_patterns: default_sync_ignores(),
+            sync_deletes: true,
+            sync_mode: "push_only".into(),
+            min_free_disk_gb: 0,
+        };
+        let pull_pair = SyncPairConfig {
+            id: "pull-1".into(),
+            local_dir: sync_dir.to_string_lossy().to_string(),
+            peer_id: "peer-x".into(),
+            peer_name: "PeerX".into(),
+            enabled: true,
+            ignore_patterns: default_sync_ignores(),
+            sync_deletes: true,
+            sync_mode: "pull_only".into(),
+            min_free_disk_gb: 0,
+        };
+
+        let rt = Arc::new(SyncRuntime::new(
+            vec![push_pair, pull_pair],
+            engine.clone(),
+            platform_bridge::native_platform(),
+        ));
+
+        // push_only blocks incoming writes from remote peer
+        assert!(rt
+            .resolve_dest_path("push-1", "peer-x", "incoming.txt", None)
+            .is_none());
+        // pull_only allows incoming writes from remote peer
+        assert!(rt
+            .resolve_dest_path("pull-1", "peer-x", "incoming.txt", None)
+            .is_some());
+        // pull_only never scans/pushes local files outbound
+        fs::write(sync_dir.join("local.txt"), b"hello").unwrap();
+        assert_eq!(rt.run_scan(Some("pull-1"), true).await, 0);
+
+        engine.shutdown();
         let _ = fs::remove_dir_all(&dir);
     }
 }

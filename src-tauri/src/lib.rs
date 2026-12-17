@@ -9,8 +9,9 @@ use core_transfer::engine::{EngineConfig, TransferDirection, TransferEngine, Tra
 use platform_bridge::PlatformProvider;
 use serde::Serialize;
 use state::{
-    clipboard_payload_hash, encode_rgba_to_png, new_platform, read_clipboard_payload,
-    write_clipboard_payload, AppState, ClipboardRingBuffer, HotDropTracker, PendingSnipImage,
+    clipboard_payload_hash, encode_rgba_to_png, match_smart_rule, new_platform,
+    read_clipboard_payload, write_clipboard_payload, AppState, ClipboardRingBuffer, HotDropTracker,
+    PendingSnipImage,
 };
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
@@ -31,6 +32,7 @@ struct ClipboardNotice {
     mime: String,
     preview: String,
     byte_len: usize,
+    full_text: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -361,6 +363,7 @@ pub fn run() {
 
             let engine = tauri::async_runtime::block_on(TransferEngine::start(cfg))
                 .expect("failed to start LjruiDrop transfer engine");
+            engine.set_smart_rules(settings.smart_rules.clone());
 
             if settings.hot_drop_enabled && !settings.hot_drop_dir.trim().is_empty() {
                 let _ = std::fs::create_dir_all(&settings.hot_drop_dir);
@@ -369,6 +372,7 @@ pub fn run() {
             let sync_runtime = Arc::new(sync_worker::SyncRuntime::new(
                 settings.sync_pairs.clone(),
                 engine.clone(),
+                platform.clone(),
             ));
             let sync_emit_handle = app.handle().clone();
             sync_runtime.set_on_activity(Arc::new(move |logs| {
@@ -601,18 +605,59 @@ pub fn run() {
                     let Some(state) = hotdrop_handle.try_state::<AppState>() else {
                         continue;
                     };
-                    let (enabled, dir_str) = {
+                    let (enabled, dir_str, rules) = {
                         let s = state.settings.read().unwrap();
-                        (s.hot_drop_enabled, s.hot_drop_dir.clone())
+                        (s.hot_drop_enabled, s.hot_drop_dir.clone(), s.smart_rules.clone())
                     };
                     if !enabled || dir_str.trim().is_empty() {
                         continue;
                     }
                     let dir = PathBuf::from(&dir_str);
-                    let ready_files = {
+                    let raw_ready = {
                         let mut tracker = state.hot_drop_tracker.lock().unwrap();
                         tracker.poll_ready_files(&dir)
                     };
+                    if raw_ready.is_empty() {
+                        continue;
+                    }
+
+                    // Apply Smart Rules before pushing Hot Drop files
+                    let mut ready_files = Vec::new();
+                    for path in raw_ready {
+                        let fname = path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("");
+                        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                        if let Some(rule) = match_smart_rule(&rules, fname, size) {
+                            if rule.action == "skip" {
+                                continue;
+                            }
+                            if rule.action == "auto_copy_text" && size <= 1024 * 1024 {
+                                if let Ok(bytes) = std::fs::read(&path) {
+                                    if std::str::from_utf8(&bytes).is_ok() {
+                                        *state.last_clipboard_hash.lock().unwrap() =
+                                            Some(clipboard_payload_hash("text/plain", &bytes));
+                                        let updated_ring = state.clipboard_history.record(
+                                            "local",
+                                            Some(format!("Hot Drop ({})", fname)),
+                                            "text/plain".to_string(),
+                                            bytes.clone(),
+                                        );
+                                        let _ = hotdrop_handle.emit(
+                                            "ljruidrop://clipboard-history-updated",
+                                            updated_ring,
+                                        );
+                                        let _ = tokio::task::spawn_blocking(move || {
+                                            let _ = write_clipboard_payload("text/plain", &bytes);
+                                        })
+                                        .await;
+                                    }
+                                }
+                            }
+                        }
+                        ready_files.push(path);
+                    }
                     if ready_files.is_empty() {
                         continue;
                     }
@@ -677,6 +722,23 @@ pub fn run() {
                 loop {
                     ticker.tick().await;
                     let _ = sync_rt.run_scan(None, false).await;
+                }
+            });
+
+            // Quiet periodic background update check every 6 hours (badge-only, no modal popup)
+            let upd_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_secs(6 * 3600));
+                ticker.tick().await; // skip immediate tick (frontend checks once on mount)
+                loop {
+                    ticker.tick().await;
+                    if let Ok(info) =
+                        github_update::check_latest_release(env!("CARGO_PKG_VERSION")).await
+                    {
+                        if info.has_update {
+                            let _ = upd_handle.emit("ljruidrop://github-update-available", info);
+                        }
+                    }
                 }
             });
 
@@ -745,6 +807,11 @@ pub fn run() {
                             mime,
                             data,
                         } => {
+                            let full_text = if !mime.starts_with("image/") && data.len() <= 64 * 1024 {
+                                Some(String::from_utf8_lossy(&data).to_string())
+                            } else {
+                                None
+                            };
                             let preview = if mime.starts_with("image/") {
                                 format!("Ảnh PNG ({} KB)", data.len().div_ceil(1024))
                             } else {
@@ -791,6 +858,7 @@ pub fn run() {
                                     mime,
                                     preview,
                                     byte_len,
+                                    full_text,
                                 },
                             );
                         }
@@ -850,6 +918,7 @@ pub fn run() {
                             peer_id,
                             rel_path,
                             saved_path,
+                            delta_saved_bytes,
                         } => {
                             let _ = handle.emit(
                                 "ljruidrop://sync-file-received",
@@ -858,6 +927,33 @@ pub fn run() {
                                     "peer_id": peer_id,
                                     "rel_path": rel_path,
                                     "saved_path": saved_path,
+                                    "delta_saved_bytes": delta_saved_bytes,
+                                }),
+                            );
+                        }
+                        TransferEvent::SmartRuleAutoCopy { file_name, text } => {
+                            let bytes = text.into_bytes();
+                            if let Some(state) = handle.try_state::<AppState>() {
+                                *state.last_clipboard_hash.lock().unwrap() =
+                                    Some(clipboard_payload_hash("text/plain", &bytes));
+                                let updated_ring = state.clipboard_history.record(
+                                    "received",
+                                    Some(format!("Smart Rule ({})", file_name)),
+                                    "text/plain".to_string(),
+                                    bytes.clone(),
+                                );
+                                let _ = handle
+                                    .emit("ljruidrop://clipboard-history-updated", updated_ring);
+                            }
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let _ = write_clipboard_payload("text/plain", &bytes);
+                            })
+                            .await;
+                            let _ = handle.emit(
+                                "ljruidrop://hotkey-notice",
+                                serde_json::json!({
+                                    "kind": "info",
+                                    "text": format!("Smart Rule: Đã tự động chép nội dung {} vào Clipboard", file_name)
                                 }),
                             );
                         }
@@ -960,6 +1056,9 @@ pub fn run() {
             commands::get_sync_activity_logs,
             commands::get_adaptive_streams,
             commands::run_lan_benchmark,
+            commands::apply_config_profile,
+            commands::export_diagnostic_bundle,
+            commands::send_text_as_file,
         ])
         .run(tauri::generate_context!())
         .expect("error while running LjruiDrop");

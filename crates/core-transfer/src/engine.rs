@@ -1,8 +1,9 @@
 use crate::discovery::{now_unix, spawn_discovery, PeerInfo, PeerRegistry, RecentPeersStore};
 use crate::pairing::{TrustedPeer, TrustedPeerStore};
 use crate::protocol::{
-    should_bypass_lz4, ChunkFrame, EncryptedStream, FileOffer, Frame, WireMessage, CHUNK_SIZE,
-    DEFAULT_PARALLEL_STREAMS, MAX_CLIPBOARD_BYTES, MAX_PARALLEL_STREAMS, PARALLEL_THRESHOLD,
+    should_bypass_lz4, ChunkFrame, DeltaBlockHash, EncryptedStream, FileOffer, Frame, WireMessage,
+    CHUNK_SIZE, DEFAULT_PARALLEL_STREAMS, DELTA_SYNC_THRESHOLD, MAX_CLIPBOARD_BYTES,
+    MAX_PARALLEL_STREAMS, PARALLEL_THRESHOLD, SMALL_FILE_PRIORITY_BYTES,
 };
 use crate::sanitize::{sanitize_relative_path, unique_dest_path};
 use crate::TransferError;
@@ -201,8 +202,83 @@ pub enum TransferEvent {
         peer_id: String,
         rel_path: String,
         saved_path: String,
+        #[serde(default)]
+        delta_saved_bytes: u64,
+    },
+    SmartRuleAutoCopy {
+        file_name: String,
+        text: String,
     },
     TransferHistoryRecorded(TransferHistoryItem),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SmartRuleConfig {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    #[serde(default)]
+    pub extension_filter: String,
+    #[serde(default)]
+    pub min_size_mb: Option<u64>,
+    #[serde(default)]
+    pub max_size_mb: Option<u64>,
+    pub action: String, // "skip" | "route_dir" | "auto_copy_text"
+    #[serde(default)]
+    pub target_dir: String,
+}
+
+pub fn matches_extension_filter(file_name: &str, filter: &str) -> bool {
+    let trimmed = filter.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower_name = Path::new(file_name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(file_name)
+        .to_ascii_lowercase();
+    for raw_tok in trimmed.split([',', ';']) {
+        let tok = raw_tok.trim().trim_start_matches('*').to_ascii_lowercase();
+        if tok.is_empty() {
+            continue;
+        }
+        let suffix = if tok.starts_with('.') {
+            tok
+        } else {
+            format!(".{}", tok)
+        };
+        if lower_name.ends_with(&suffix) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn matches_size_bounds(size_bytes: u64, min_mb: Option<u64>, max_mb: Option<u64>) -> bool {
+    if let Some(min) = min_mb {
+        if size_bytes < min.saturating_mul(1024 * 1024) {
+            return false;
+        }
+    }
+    if let Some(max) = max_mb {
+        if size_bytes > max.saturating_mul(1024 * 1024) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn evaluate_smart_rule<'a>(
+    rules: &'a [SmartRuleConfig],
+    file_name: &str,
+    size_bytes: u64,
+) -> Option<&'a SmartRuleConfig> {
+    rules.iter().find(|r| {
+        r.enabled
+            && matches_extension_filter(file_name, &r.extension_filter)
+            && matches_size_bounds(size_bytes, r.min_size_mb, r.max_size_mb)
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -233,6 +309,7 @@ pub trait SyncTargetHandler: Send + Sync {
         rel_path: &str,
         dest_path: &Path,
         blake3_hash: [u8; 32],
+        delta_saved_bytes: u64,
     );
     fn on_sync_conflict(&self, _pair_id: &str, _rel_path: &str, _backup_path: &Path) {}
     fn on_sync_delete_received(&self, _pair_id: &str, _peer_id: &str, _rel_path: &str) {}
@@ -377,6 +454,9 @@ struct FileReceiveTarget {
     file_name: String,
     rel_path: PathBuf,
     sync_dest: Option<PathBuf>,
+    route_dir: Option<PathBuf>,
+    auto_copy_text: bool,
+    delta_saved_bytes: u64,
     part_path: PathBuf,
     meta_path: PathBuf,
     legacy_meta_path: PathBuf,
@@ -529,6 +609,7 @@ struct EngineInner {
     organize_by_date: AtomicBool,
     security_shield: Arc<SecurityShield>,
     sync_handler: RwLock<Option<Arc<dyn SyncTargetHandler>>>,
+    smart_rules: RwLock<Vec<SmartRuleConfig>>,
     events: broadcast::Sender<TransferEvent>,
     pending_offers: Mutex<HashMap<String, oneshot::Sender<OfferDecision>>>,
     active_receives: Mutex<HashMap<String, Arc<ReceiveSessionState>>>,
@@ -585,6 +666,7 @@ impl TransferEngine {
                 organize_by_date: AtomicBool::new(config.organize_by_date),
                 security_shield: security_shield.clone(),
                 sync_handler: RwLock::new(None),
+                smart_rules: RwLock::new(Vec::new()),
                 events: events.clone(),
                 pending_offers: Mutex::new(HashMap::new()),
                 active_receives: Mutex::new(HashMap::new()),
@@ -934,6 +1016,10 @@ impl TransferEngine {
         *self.inner.sync_handler.write().unwrap() = Some(handler);
     }
 
+    pub fn set_smart_rules(&self, rules: Vec<SmartRuleConfig>) {
+        *self.inner.smart_rules.write().unwrap() = rules;
+    }
+
     pub fn update_trusted_peer_rules(
         &self,
         device_id: &str,
@@ -1170,6 +1256,29 @@ impl TransferEngine {
         Ok(enc)
     }
 
+    async fn connect_to_peer_resilient(&self, peer: &PeerInfo) -> Result<EncryptedStream, TransferError> {
+        let mut last_err = None;
+        for attempt in 0..3 {
+            let current_peer = self
+                .inner
+                .peers
+                .get(&peer.device_id)
+                .unwrap_or_else(|| peer.clone());
+            match self.connect_to_peer(&current_peer).await {
+                Ok(conn) => return Ok(conn),
+                Err(err) => {
+                    let retryable = matches!(&err, TransferError::Io(_));
+                    last_err = Some(err);
+                    if !retryable || attempt == 2 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(250 * (attempt as u64 + 1))).await;
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| TransferError::PeerNotFound(peer.device_id.clone())))
+    }
+
     /// Initiates TOFU pairing with a peer. Remote displays a 6-digit PIN.
     pub async fn request_pairing(&self, peer_id: &str) -> Result<(), TransferError> {
         let peer = self
@@ -1276,13 +1385,16 @@ impl TransferEngine {
             .get(peer_id)
             .ok_or_else(|| TransferError::PeerNotFound(peer_id.to_string()))?;
 
-        let expanded = tokio::task::spawn_blocking(move || expand_paths(&paths))
+        let mut expanded = tokio::task::spawn_blocking(move || expand_paths(&paths))
             .await
             .map_err(|e| TransferError::Protocol(e.to_string()))??;
 
         if expanded.is_empty() {
             return Err(TransferError::Protocol("no files found to send".to_string()));
         }
+
+        // Priority Queue: send small files (< 8 MB) first so recipients can preview docs/images immediately.
+        sort_paths_by_priority(&mut expanded);
 
         let transfer_id = Uuid::new_v4().to_string();
         let total_bytes: u64 = expanded.iter().map(|(_, _, sz)| *sz).sum();
@@ -1316,21 +1428,38 @@ impl TransferEngine {
             .await
             .insert(transfer_id.clone(), transfer_control.clone());
 
-        let result = self
-            .run_send_files(
-                &transfer_id,
-                &peer,
-                expanded,
-                files,
-                display_name.clone(),
-                total_bytes,
-                parallel_streams,
-                transfer_control,
-                None,
-                None,
-                None,
-            )
-            .await;
+        // Resilient retry with exponential backoff on transient LAN/IP hiccups
+        let mut result = Ok(());
+        for attempt in 0..3 {
+            let latest_peer = self
+                .inner
+                .peers
+                .get(peer_id)
+                .unwrap_or_else(|| peer.clone());
+            result = self
+                .run_send_files(
+                    &transfer_id,
+                    &latest_peer,
+                    expanded.clone(),
+                    files.clone(),
+                    display_name.clone(),
+                    total_bytes,
+                    parallel_streams,
+                    transfer_control.clone(),
+                    None,
+                    None,
+                    None,
+                )
+                .await;
+
+            match &result {
+                Ok(()) => break,
+                Err(TransferError::Io(_)) if attempt < 2 && !transfer_control.is_cancelled() => {
+                    tokio::time::sleep(Duration::from_millis(350 * (attempt as u64 + 1))).await;
+                }
+                Err(_) => break,
+            }
+        }
 
         self.inner.active_controls.lock().await.remove(&transfer_id);
 
@@ -1665,7 +1794,7 @@ impl TransferEngine {
         sync_pair_id: Option<String>,
         sync_base_hash: Option<String>,
     ) -> Result<(), TransferError> {
-        let mut control = self.connect_to_peer(peer).await?;
+        let mut control = self.connect_to_peer_resilient(peer).await?;
 
         let init_ev = TransferProgressEvent {
             transfer_id: transfer_id.to_string(),
@@ -1694,6 +1823,48 @@ impl TransferEngine {
             None => (false, None, None),
         };
 
+        // Block-level Delta Sync negotiation for large (>= 32 MB) sync files
+        let mut delta_reuse_chunks: Vec<u32> = Vec::new();
+        if let Some(ref pair_id) = sync_pair_id {
+            if files.len() == 1 && files[0].size >= DELTA_SYNC_THRESHOLD {
+                control
+                    .send_control(&WireMessage::DeltaManifestRequest {
+                        pair_id: pair_id.clone(),
+                        sender_device_id: self.device_id(),
+                        relative_path: files[0].relative_path.clone(),
+                        file_size: files[0].size,
+                        block_size: CHUNK_SIZE as u32,
+                    })
+                    .await?;
+                if let Frame::Control(WireMessage::DeltaManifestResponse {
+                    exists: true,
+                    file_size: remote_size,
+                    blocks,
+                }) = control.recv_frame().await?
+                {
+                    if !blocks.is_empty() && remote_size > 0 {
+                        let local_path = expanded[0].0.clone();
+                        let local_blocks = tokio::task::spawn_blocking(move || {
+                            compute_file_block_hashes(&local_path, CHUNK_SIZE as u32)
+                        })
+                        .await
+                        .map_err(|e| TransferError::Protocol(e.to_string()))??;
+                        let remote_map: HashMap<u32, String> = blocks
+                            .into_iter()
+                            .map(|b| (b.block_index, b.blake3_hex))
+                            .collect();
+                        for lb in local_blocks {
+                            if let Some(r_hex) = remote_map.get(&lb.block_index) {
+                                if r_hex.eq_ignore_ascii_case(&lb.blake3_hex) {
+                                    delta_reuse_chunks.push(lb.block_index);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         control
             .send_control(&WireMessage::TransferOffer {
                 transfer_id: transfer_id.to_string(),
@@ -1709,6 +1880,7 @@ impl TransferEngine {
                 update_sha256,
                 sync_pair_id,
                 sync_base_hash,
+                delta_reuse_chunks,
             })
             .await?;
 
@@ -2057,6 +2229,7 @@ impl TransferEngine {
                 update_sha256: None,
                 sync_pair_id: None,
                 sync_base_hash: None,
+                delta_reuse_chunks: Vec::new(),
             })
             .await?;
 
@@ -2504,6 +2677,104 @@ impl TransferEngine {
                 .await?;
             }
 
+            WireMessage::DeltaManifestRequest {
+                pair_id,
+                sender_device_id,
+                relative_path,
+                file_size: _,
+                block_size,
+            } => {
+                let verified_id = core_crypto::device_id_from_pubkey(&conn.peer_pubkey);
+                let verified_hex = hex::encode(conn.peer_pubkey);
+                let is_trusted = self.inner.auto_trust_psk_peers.load(Ordering::Relaxed)
+                    || self
+                        .inner
+                        .trusted
+                        .is_trusted(&sender_device_id, &verified_hex);
+                let dest_opt = if verified_id == sender_device_id
+                    && is_trusted
+                    && sanitize_relative_path(&relative_path).is_ok()
+                {
+                    let handler_opt = self.inner.sync_handler.read().unwrap().clone();
+                    handler_opt.and_then(|h| {
+                        h.resolve_dest_path(&pair_id, &sender_device_id, &relative_path, None)
+                    })
+                } else {
+                    None
+                };
+
+                let resp = if let Some(dest) = dest_opt.filter(|p| p.is_file()) {
+                    let bsize = block_size.max(64 * 1024).min(CHUNK_SIZE as u32 * 2);
+                    let meta_len = fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+                    let blocks = tokio::task::spawn_blocking(move || {
+                        compute_file_block_hashes(&dest, bsize)
+                    })
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default();
+                    WireMessage::DeltaManifestResponse {
+                        exists: true,
+                        file_size: meta_len,
+                        blocks,
+                    }
+                } else {
+                    WireMessage::DeltaManifestResponse {
+                        exists: false,
+                        file_size: 0,
+                        blocks: Vec::new(),
+                    }
+                };
+                conn.send_control(&resp).await?;
+
+                // Continue on the same encrypted stream to receive the subsequent TransferOffer
+                let next_frame = match conn.recv_frame().await {
+                    Ok(f) => f,
+                    Err(TransferError::Io(e))
+                        if e.kind() == std::io::ErrorKind::UnexpectedEof =>
+                    {
+                        return Ok(());
+                    }
+                    Err(e) => return Err(e),
+                };
+                if let Frame::Control(WireMessage::TransferOffer {
+                    transfer_id,
+                    sender_device_id,
+                    sender_name,
+                    files,
+                    chunk_size,
+                    is_clipboard,
+                    clipboard_mime,
+                    parallel_streams,
+                    is_app_update,
+                    update_version,
+                    update_sha256,
+                    sync_pair_id,
+                    sync_base_hash,
+                    delta_reuse_chunks,
+                }) = next_frame
+                {
+                    self.handle_transfer_offer(
+                        &mut conn,
+                        transfer_id,
+                        sender_device_id,
+                        sender_name,
+                        files,
+                        chunk_size,
+                        is_clipboard,
+                        clipboard_mime,
+                        parallel_streams,
+                        is_app_update,
+                        update_version,
+                        update_sha256,
+                        sync_pair_id,
+                        sync_base_hash,
+                        delta_reuse_chunks,
+                    )
+                    .await?;
+                }
+            }
+
             WireMessage::TransferOffer {
                 transfer_id,
                 sender_device_id,
@@ -2518,6 +2789,7 @@ impl TransferEngine {
                 update_sha256,
                 sync_pair_id,
                 sync_base_hash,
+                delta_reuse_chunks,
             } => {
                 self.handle_transfer_offer(
                     &mut conn,
@@ -2534,6 +2806,7 @@ impl TransferEngine {
                     update_sha256,
                     sync_pair_id,
                     sync_base_hash,
+                    delta_reuse_chunks,
                 )
                 .await?;
             }
@@ -2565,6 +2838,7 @@ impl TransferEngine {
         update_sha256: Option<String>,
         sync_pair_id: Option<String>,
         sync_base_hash: Option<String>,
+        delta_reuse_chunks: Vec<u32>,
     ) -> Result<(), TransferError> {
         if files.is_empty() || chunk_size == 0 || chunk_size as usize > CHUNK_SIZE * 2 {
             conn.send_control(&WireMessage::TransferReject {
@@ -2674,7 +2948,39 @@ impl TransferEngine {
         let auto_accept =
             is_trusted && (is_app_update || sync_pair_id.is_some() || effective_auto_accept);
 
-        let mut skipped_indices: Vec<u32> = Vec::new();
+        let smart_rules_snapshot = self.inner.smart_rules.read().unwrap().clone();
+        let mut rule_skip_indices: HashSet<u32> = HashSet::new();
+        let mut rule_route_dirs: Vec<Option<PathBuf>> = vec![None; files.len()];
+        let mut rule_auto_copy: Vec<bool> = vec![false; files.len()];
+        if !is_clipboard && !is_app_update && sync_pair_id.is_none() && !smart_rules_snapshot.is_empty() {
+            for (idx, f) in files.iter().enumerate() {
+                if let Some(rule) = evaluate_smart_rule(&smart_rules_snapshot, &f.relative_path, f.size) {
+                    match rule.action.as_str() {
+                        "skip" => {
+                            rule_skip_indices.insert(idx as u32);
+                        }
+                        "route_dir" if !rule.target_dir.trim().is_empty() => {
+                            rule_route_dirs[idx] = Some(PathBuf::from(rule.target_dir.trim()));
+                        }
+                        "auto_copy_text" => {
+                            rule_auto_copy[idx] = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if rule_skip_indices.len() >= files.len() {
+                conn.send_control(&WireMessage::TransferReject {
+                    transfer_id,
+                    reason: "Blocked by Smart Rule".to_string(),
+                })
+                .await?;
+                return Ok(());
+            }
+        }
+
+        let mut skipped_indices: Vec<u32> = rule_skip_indices.iter().copied().collect();
+        skipped_indices.sort_unstable();
         if !auto_accept {
             let (tx, rx) = oneshot::channel();
             self.inner
@@ -2722,6 +3028,7 @@ impl TransferEngine {
                     .into_iter()
                     .filter(|&i| (i as usize) < files.len())
                     .collect();
+                dedup.extend(rule_skip_indices);
                 if dedup.len() >= files.len() {
                     conn.send_control(&WireMessage::TransferReject {
                         transfer_id,
@@ -2776,6 +3083,9 @@ impl TransferEngine {
                         file_name: f.relative_path.clone(),
                         rel_path: rel,
                         sync_dest: None,
+                        route_dir: None,
+                        auto_copy_text: false,
+                        delta_saved_bytes: 0,
                         part_path: PathBuf::new(),
                         meta_path: PathBuf::new(),
                         legacy_meta_path: PathBuf::new(),
@@ -2788,8 +3098,11 @@ impl TransferEngine {
                     continue;
                 }
                 let sync_dest = sync_dests.get(idx).cloned();
+                let route_dir = rule_route_dirs.get(idx).cloned().flatten();
+                let auto_copy_text = rule_auto_copy.get(idx).copied().unwrap_or(false);
                 let base_target = sync_dest
                     .clone()
+                    .or_else(|| route_dir.as_ref().map(|d| d.join(&rel)))
                     .unwrap_or_else(|| download_dir.join(&rel));
                 if let Some(parent) = base_target.parent() {
                     fs::create_dir_all(parent)?;
@@ -2799,7 +3112,7 @@ impl TransferEngine {
                 let legacy_meta_path =
                     PathBuf::from(format!("{}.ljruidrop.meta", base_target.display()));
 
-                let (received_chunks, chunk_blake3) = if part_path.exists()
+                let (mut received_chunks, mut chunk_blake3) = if part_path.exists()
                     && (meta_path.exists() || legacy_meta_path.exists())
                 {
                     let part_c = part_path.clone();
@@ -2822,9 +3135,6 @@ impl TransferEngine {
                 } else {
                     (HashSet::new(), HashMap::new())
                 };
-                for &ci in &received_chunks {
-                    already_bytes += chunk_byte_len(f.size, ci, chunk_size) as u64;
-                }
 
                 // Pre-allocate .part file on disk so parallel chunk offsets can be written safely
                 let part_c = part_path.clone();
@@ -2842,6 +3152,43 @@ impl TransferEngine {
                 .await
                 .map_err(|e| TransferError::Protocol(e.to_string()))??;
 
+                // Block-level Delta Sync: copy unchanged 4 MB blocks from existing sync_dest into .part
+                let mut delta_saved_bytes: u64 = 0;
+                if idx == 0 && sync_pair_id.is_some() && !delta_reuse_chunks.is_empty() {
+                    if let Some(ref existing_dest) = sync_dest {
+                        if existing_dest.is_file() {
+                            let src_existing = existing_dest.clone();
+                            let dst_part = part_path.clone();
+                            let reuse_list = delta_reuse_chunks.clone();
+                            let exp_size = f.size;
+                            let tot_chunks = f.total_chunks;
+                            let csize = chunk_size;
+                            let copied = tokio::task::spawn_blocking(move || {
+                                copy_reused_delta_blocks(
+                                    &src_existing,
+                                    &dst_part,
+                                    &reuse_list,
+                                    exp_size,
+                                    csize,
+                                    tot_chunks,
+                                )
+                            })
+                            .await
+                            .map_err(|e| TransferError::Protocol(e.to_string()))??;
+                            for (ci, hash_hex, bytes_len) in copied {
+                                if received_chunks.insert(ci) {
+                                    chunk_blake3.insert(ci, hash_hex);
+                                    delta_saved_bytes = delta_saved_bytes.saturating_add(bytes_len);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                for &ci in &received_chunks {
+                    already_bytes += chunk_byte_len(f.size, ci, chunk_size) as u64;
+                }
+
                 remaining_chunks += (f.total_chunks as usize).saturating_sub(received_chunks.len());
                 let mut done_vec: Vec<u32> = received_chunks.iter().copied().collect();
                 done_vec.sort_unstable();
@@ -2851,6 +3198,9 @@ impl TransferEngine {
                     file_name: f.relative_path.clone(),
                     rel_path: rel,
                     sync_dest,
+                    route_dir,
+                    auto_copy_text,
+                    delta_saved_bytes,
                     part_path,
                     meta_path,
                     legacy_meta_path,
@@ -3029,12 +3379,14 @@ impl TransferEngine {
                 }
 
                 if let Some(ref pair_id) = sync_pair_id {
+                    let delta_bytes = session.inner.lock().await.files.first().map(|f| f.delta_saved_bytes).unwrap_or(0);
                     for (f, saved) in files.iter().zip(saved_paths.iter()) {
                         let _ = self.inner.events.send(TransferEvent::SyncFileReceived {
                             pair_id: pair_id.clone(),
                             peer_id: sender_device_id.clone(),
                             rel_path: f.relative_path.clone(),
                             saved_path: saved.clone(),
+                            delta_saved_bytes: delta_bytes,
                         });
                     }
                 }
@@ -3423,7 +3775,13 @@ impl TransferEngine {
 
                 if let Some(ref h) = handler {
                     let rel_str = target.rel_path.to_string_lossy().replace('\\', "/");
-                    h.on_sync_file_received(pair_id, &rel_str, &dest_path, incoming_hash);
+                    h.on_sync_file_received(
+                        pair_id,
+                        &rel_str,
+                        &dest_path,
+                        incoming_hash,
+                        target.delta_saved_bytes,
+                    );
                 }
                 fs::rename(&target.part_path, &dest_path)?;
                 saved_paths.push(dest_path.to_string_lossy().to_string());
@@ -3438,11 +3796,24 @@ impl TransferEngine {
             }
             let _ = fs::remove_file(&target.meta_path);
             let _ = fs::remove_file(&target.legacy_meta_path);
-            let final_path = unique_dest_path(&session.download_dir, &target.rel_path);
+            let dest_root = target.route_dir.as_deref().unwrap_or(&session.download_dir);
+            let final_path = unique_dest_path(dest_root, &target.rel_path);
             if let Some(parent) = final_path.parent() {
                 fs::create_dir_all(parent)?;
             }
             fs::rename(&target.part_path, &final_path)?;
+            if target.auto_copy_text && target.size <= 1024 * 1024 {
+                if let Ok(raw) = fs::read(&final_path) {
+                    if let Ok(text) = String::from_utf8(raw) {
+                        if !text.trim().is_empty() {
+                            let _ = self.inner.events.send(TransferEvent::SmartRuleAutoCopy {
+                                file_name: target.file_name.clone(),
+                                text,
+                            });
+                        }
+                    }
+                }
+            }
             saved_paths.push(final_path.to_string_lossy().to_string());
         }
 
@@ -3711,6 +4082,70 @@ fn expand_paths(paths: &[PathBuf]) -> Result<Vec<(PathBuf, String, u64)>, Transf
         }
     }
     Ok(out)
+}
+
+/// Orders batch files so small files (< 8 MB) are transferred before large ones.
+pub fn sort_paths_by_priority(expanded: &mut [(PathBuf, String, u64)]) {
+    expanded.sort_by_key(|(_, _, size)| (*size >= SMALL_FILE_PRIORITY_BYTES, *size));
+}
+
+/// Computes per-block BLAKE3 hex hashes (`block_size` bytes per block) for Delta Sync.
+pub fn compute_file_block_hashes(
+    path: &Path,
+    block_size: u32,
+) -> std::io::Result<Vec<DeltaBlockHash>> {
+    let mut file = File::open(path)?;
+    let size = file.metadata()?.len();
+    if size == 0 || block_size == 0 {
+        return Ok(Vec::new());
+    }
+    let total_blocks = compute_total_chunks(size, block_size);
+    let mut out = Vec::with_capacity(total_blocks as usize);
+    let mut buf = vec![0u8; block_size as usize];
+    for bi in 0..total_blocks {
+        let len = chunk_byte_len(size, bi, block_size);
+        file.read_exact(&mut buf[..len])?;
+        let hex_hash = hex::encode(core_crypto::blake3_hash(&buf[..len]));
+        out.push(DeltaBlockHash {
+            block_index: bi,
+            blake3_hex: hex_hash,
+        });
+    }
+    Ok(out)
+}
+
+/// Copies matching 4 MB blocks from existing destination file into `.ljruidrop.part` for Delta Sync.
+fn copy_reused_delta_blocks(
+    existing_dest: &Path,
+    part_path: &Path,
+    reuse_chunks: &[u32],
+    expected_size: u64,
+    chunk_size: u32,
+    total_chunks: u32,
+) -> std::io::Result<Vec<(u32, String, u64)>> {
+    let mut src = File::open(existing_dest)?;
+    let src_len = src.metadata()?.len();
+    let mut dst = OpenOptions::new().write(true).open(part_path)?;
+    let mut buf = vec![0u8; chunk_size as usize];
+    let mut copied = Vec::new();
+
+    for &ci in reuse_chunks {
+        if ci >= total_chunks {
+            continue;
+        }
+        let len = chunk_byte_len(expected_size, ci, chunk_size);
+        let offset = ci as u64 * chunk_size as u64;
+        if len == 0 || offset + len as u64 > src_len {
+            continue;
+        }
+        src.seek(SeekFrom::Start(offset))?;
+        src.read_exact(&mut buf[..len])?;
+        dst.seek(SeekFrom::Start(offset))?;
+        dst.write_all(&buf[..len])?;
+        let hash_hex = hex::encode(core_crypto::blake3_hash(&buf[..len]));
+        copied.push((ci, hash_hex, len as u64));
+    }
+    Ok(copied)
 }
 
 #[cfg(test)]
@@ -4555,6 +4990,7 @@ mod tests {
                 rel_path: &str,
                 _dest_path: &Path,
                 _blake3_hash: [u8; 32],
+                _delta_saved_bytes: u64,
             ) {
                 if let Ok(mut g) = self.echo_recorded.try_lock() {
                     g.push((pair_id.to_string(), rel_path.to_string()));
@@ -4626,6 +5062,7 @@ mod tests {
                 _rel_path: &str,
                 _dest_path: &Path,
                 _blake3_hash: [u8; 32],
+                _delta_saved_bytes: u64,
             ) {
             }
             fn on_sync_conflict(&self, _pair_id: &str, rel_path: &str, backup_path: &Path) {
@@ -4780,5 +5217,143 @@ mod tests {
         assert_eq!(eng.adapt_parallel_streams_from_benchmark(240.0), 8);
 
         eng.shutdown();
+    }
+
+    #[test]
+    fn priority_queue_sorts_small_files_before_large_files() {
+        let mut items = vec![
+            (PathBuf::from("video.mkv"), "video.mkv".to_string(), 50 * 1024 * 1024),
+            (PathBuf::from("notes.txt"), "notes.txt".to_string(), 1024),
+            (PathBuf::from("iso.img"), "iso.img".to_string(), 9 * 1024 * 1024),
+            (PathBuf::from("photo.jpg"), "photo.jpg".to_string(), 2 * 1024 * 1024),
+        ];
+        sort_paths_by_priority(&mut items);
+        let names: Vec<&str> = items.iter().map(|(_, n, _)| n.as_str()).collect();
+        assert_eq!(names, vec!["notes.txt", "photo.jpg", "iso.img", "video.mkv"]);
+    }
+
+    #[test]
+    fn smart_rules_filter_extensions_and_size_bounds() {
+        let rules = vec![
+            SmartRuleConfig {
+                id: "r1".into(),
+                name: "Skip tmp".into(),
+                enabled: true,
+                extension_filter: "*.tmp, .log".into(),
+                min_size_mb: None,
+                max_size_mb: None,
+                action: "skip".into(),
+                target_dir: String::new(),
+            },
+            SmartRuleConfig {
+                id: "r2".into(),
+                name: "Route big videos".into(),
+                enabled: true,
+                extension_filter: ".mp4,.mkv".into(),
+                min_size_mb: Some(10),
+                max_size_mb: None,
+                action: "route_dir".into(),
+                target_dir: "D:\\Videos".into(),
+            },
+        ];
+        assert_eq!(
+            evaluate_smart_rule(&rules, "debug.log", 500).map(|r| r.id.as_str()),
+            Some("r1")
+        );
+        assert!(evaluate_smart_rule(&rules, "small.mp4", 2 * 1024 * 1024).is_none());
+        assert_eq!(
+            evaluate_smart_rule(&rules, "clip.MP4", 25 * 1024 * 1024).map(|r| r.id.as_str()),
+            Some("r2")
+        );
+    }
+
+    #[tokio::test]
+    async fn delta_block_level_sync_reuses_unchanged_4mb_blocks_on_32mb_file() {
+        struct DeltaSyncHandler {
+            pair_id: String,
+            dest_root: PathBuf,
+            saved_bytes: Arc<Mutex<Vec<u64>>>,
+        }
+        impl SyncTargetHandler for DeltaSyncHandler {
+            fn resolve_dest_path(
+                &self,
+                pair_id: &str,
+                _peer_id: &str,
+                rel_path: &str,
+                _base_hash_hex: Option<&str>,
+            ) -> Option<PathBuf> {
+                (pair_id == self.pair_id).then(|| self.dest_root.join(rel_path))
+            }
+            fn on_sync_file_received(
+                &self,
+                _pair_id: &str,
+                _rel_path: &str,
+                _dest_path: &Path,
+                _blake3_hash: [u8; 32],
+                delta_saved_bytes: u64,
+            ) {
+                if let Ok(mut g) = self.saved_bytes.try_lock() {
+                    g.push(delta_saved_bytes);
+                }
+            }
+        }
+
+        let dir_a = tempdir().unwrap();
+        let dir_b = tempdir().unwrap();
+        let sync_a = dir_a.path().join("sync");
+        let sync_b = dir_b.path().join("sync");
+        fs::create_dir_all(&sync_a).unwrap();
+        fs::create_dir_all(&sync_b).unwrap();
+
+        // 36 MB file (9 chunks of 4 MB) — modify only chunk 4
+        let total_len = 36 * 1024 * 1024;
+        let mut data_b = vec![0x33u8; total_len];
+        for (i, b) in data_b.iter_mut().enumerate() {
+            *b = (i % 241) as u8;
+        }
+        let mut data_a = data_b.clone();
+        for b in &mut data_a[4 * CHUNK_SIZE..5 * CHUNK_SIZE] {
+            *b ^= 0xFF;
+        }
+
+        let dest_file = sync_b.join("huge_36mb.bin");
+        let src_file = sync_a.join("huge_36mb.bin");
+        fs::write(&dest_file, &data_b).unwrap();
+        fs::write(&src_file, &data_a).unwrap();
+        let base_hex = hex::encode(core_crypto::blake3_hash(&data_b));
+
+        let mut cfg_a = EngineConfig::new("DeltaA".into(), dir_a.path().join("data"), dir_a.path().join("dl"));
+        cfg_a.tcp_port = 0;
+        cfg_a.enable_discovery = false;
+        let mut cfg_b = EngineConfig::new("DeltaB".into(), dir_b.path().join("data"), dir_b.path().join("dl"));
+        cfg_b.tcp_port = 0;
+        cfg_b.enable_discovery = false;
+
+        let eng_a = TransferEngine::start(cfg_a).await.unwrap();
+        let eng_b = TransferEngine::start(cfg_b).await.unwrap();
+        eng_a.connect_direct_ip(&format!("127.0.0.1:{}", eng_b.tcp_port())).await.unwrap();
+
+        let saved_bytes = Arc::new(Mutex::new(Vec::new()));
+        eng_b.set_sync_handler(Arc::new(DeltaSyncHandler {
+            pair_id: "pair-delta".to_string(),
+            dest_root: sync_b.clone(),
+            saved_bytes: saved_bytes.clone(),
+        }));
+
+        eng_a
+            .send_sync_file(&eng_b.device_id(), "pair-delta", &sync_a, &src_file, Some(base_hex))
+            .await
+            .expect("delta sync should succeed");
+
+        assert_eq!(
+            compute_file_blake3(&dest_file).unwrap(),
+            core_crypto::blake3_hash(&data_a)
+        );
+        // 8 of 9 chunks (32 MB) were identical and reused directly from disk
+        let recorded = saved_bytes.lock().await;
+        assert_eq!(recorded.as_slice(), &[8 * CHUNK_SIZE as u64]);
+
+        eng_a.shutdown();
+        eng_b.shutdown();
     }
 }

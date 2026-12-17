@@ -376,10 +376,194 @@ pub fn get_settings(state: State<'_, AppState>) -> AppSettings {
 }
 
 #[tauri::command]
-pub fn update_settings(
-    mut settings: AppSettings,
+pub fn apply_config_profile(
+    profile_id: String,
     app: AppHandle,
     state: State<'_, AppState>,
+) -> Result<AppSettings, String> {
+    let mut next = state.settings.read().unwrap().clone();
+    let Some(profile) = next
+        .config_profiles
+        .iter()
+        .find(|p| p.id == profile_id)
+        .cloned()
+    else {
+        return Err("Không tìm thấy hồ sơ cấu hình".to_string());
+    };
+    next.room_passphrase = profile.room_passphrase;
+    if !profile.download_dir.trim().is_empty() {
+        next.download_dir = profile.download_dir;
+    }
+    if !profile.hot_drop_dir.trim().is_empty() {
+        next.hot_drop_dir = profile.hot_drop_dir;
+    }
+    next.strict_tofu = profile.strict_tofu;
+    next.focus_mode = profile.focus_mode;
+    next.active_profile_id = Some(profile.id);
+    apply_and_save_settings(next, &app, &state)
+}
+
+fn mask_ip_for_diagnostics(ip: &str) -> String {
+    let parts: Vec<&str> = ip.split('.').collect();
+    if parts.len() == 4 {
+        format!("{}.{}.{}.*", parts[0], parts[1], parts[2])
+    } else {
+        "masked".to_string()
+    }
+}
+
+fn redact_rel_path_ext(rel: &str) -> String {
+    Path::new(rel)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| format!("[redacted].{}", ext))
+        .unwrap_or_else(|| "[redacted]".to_string())
+}
+
+#[tauri::command]
+pub async fn export_diagnostic_bundle(
+    save_path: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<DiagnosticBundleReport, String> {
+    let platform = state.platform.clone();
+    let lan_link = tokio::task::spawn_blocking(move || platform.get_lan_link_info())
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut shield = state.engine.security_shield_stats();
+    shield.last_blocked_ip = shield.last_blocked_ip.as_deref().map(mask_ip_for_diagnostics);
+
+    let peers = state.engine.list_peers();
+    let online_peers = peers.iter().filter(|p| p.online).count();
+    let trusted_peers = state.engine.list_trusted_peers().len();
+    let local_ips: Vec<String> = list_local_lan_ips()
+        .into_iter()
+        .map(|ip| mask_ip_for_diagnostics(&ip))
+        .collect();
+    let settings = state.settings.read().unwrap().clone();
+    let sync_logs: Vec<serde_json::Value> = state
+        .sync_runtime
+        .get_activity_logs()
+        .into_iter()
+        .take(20)
+        .map(|l| {
+            serde_json::json!({
+                "timestamp": l.timestamp,
+                "pair_id": l.pair_id,
+                "action": l.action,
+                "file_ext": redact_rel_path_ext(&l.rel_path),
+            })
+        })
+        .collect();
+    let incomplete_count = state.engine.list_incomplete_transfers().len();
+    let ts = now_unix();
+
+    let bundle = serde_json::json!({
+        "app": "LjruiDrop",
+        "version": env!("CARGO_PKG_VERSION"),
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "exported_at": ts,
+        "network": {
+            "tcp_port": state.engine.tcp_port(),
+            "udp_port": 47821,
+            "web_drop_port": DEFAULT_WEB_DROP_PORT,
+            "masked_local_ips": local_ips,
+            "adaptive_streams": state.engine.preferred_parallel_streams(),
+            "lan_link": lan_link,
+        },
+        "peers": {
+            "online_count": online_peers,
+            "discovered_count": peers.len(),
+            "trusted_count": trusted_peers,
+        },
+        "security_shield": shield,
+        "settings_summary": {
+            "auto_accept": settings.auto_accept,
+            "strict_tofu": settings.strict_tofu,
+            "has_custom_room_passphrase": !settings.room_passphrase.trim().is_empty(),
+            "max_bandwidth_mbps": settings.max_bandwidth_mbps,
+            "organize_by_date": settings.organize_by_date,
+            "live_clipboard_sync": settings.live_clipboard_sync,
+            "hot_drop_enabled": settings.hot_drop_enabled,
+            "focus_mode": settings.focus_mode,
+            "smart_rules_count": settings.smart_rules.len(),
+            "sync_pairs_count": settings.sync_pairs.len(),
+            "config_profiles_count": settings.config_profiles.len(),
+        },
+        "incomplete_checkpoints_count": incomplete_count,
+        "recent_sync_activity": sync_logs,
+    });
+
+    let json = serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())?;
+    let target_path = match save_path.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        Some(p) => PathBuf::from(p),
+        None => state
+            .engine
+            .download_dir()
+            .join(format!("ljruidrop-diagnostic-{}.json", ts)),
+    };
+    if let Some(parent) = target_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    fs::write(&target_path, json.as_bytes()).map_err(|e| e.to_string())?;
+
+    Ok(DiagnosticBundleReport {
+        saved_path: target_path.to_string_lossy().to_string(),
+        json,
+    })
+}
+
+#[tauri::command]
+pub async fn send_text_as_file(
+    peer_id: String,
+    file_name: String,
+    content: String,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let base_name = Path::new(file_name.trim())
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("snippet.txt");
+    let clean_name: String = base_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let final_name = if clean_name.trim_matches('.').is_empty() {
+        "snippet.txt".to_string()
+    } else {
+        clean_name
+    };
+    let dir = std::env::temp_dir()
+        .join("ljruidrop_snippets")
+        .join(uuid::Uuid::new_v4().simple().to_string());
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let file_path = dir.join(final_name);
+    fs::write(&file_path, content.as_bytes()).map_err(|e| e.to_string())?;
+    let res = state
+        .engine
+        .send_paths(&peer_id, vec![file_path.clone()])
+        .await
+        .map_err(|e| e.to_string());
+    let _ = fs::remove_dir_all(&dir);
+    res
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DiagnosticBundleReport {
+    pub saved_path: String,
+    pub json: String,
+}
+
+fn apply_and_save_settings(
+    mut settings: AppSettings,
+    app: &AppHandle,
+    state: &AppState,
 ) -> Result<AppSettings, String> {
     let prev = state.settings.read().unwrap().clone();
 
@@ -395,6 +579,7 @@ pub fn update_settings(
     state
         .engine
         .set_organize_by_date(settings.organize_by_date);
+    state.engine.set_smart_rules(settings.smart_rules.clone());
 
     if settings.hot_drop_dir.trim().is_empty() {
         settings.hot_drop_dir = PathBuf::from(&settings.download_dir)
@@ -424,7 +609,7 @@ pub fn update_settings(
     }
 
     if settings.live_clipboard_sync && !prev.live_clipboard_sync {
-        seed_clipboard_hash(&state);
+        seed_clipboard_hash(state);
     }
 
     if settings.room_passphrase != prev.room_passphrase {
@@ -450,6 +635,15 @@ pub fn update_settings(
     *state.settings.write().unwrap() = settings.clone();
     let _ = app.emit("ljruidrop://settings-updated", settings.clone());
     Ok(settings)
+}
+
+#[tauri::command]
+pub fn update_settings(
+    settings: AppSettings,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<AppSettings, String> {
+    apply_and_save_settings(settings, &app, &state)
 }
 
 #[tauri::command]

@@ -719,7 +719,7 @@ where
 
     match (method, path) {
         ("GET", "/") => {
-            let html = render_mobile_page(expected_token, cert_pem.is_some());
+            let html = render_mobile_page(expected_token, cert_pem.is_some(), expires_at);
             write_simple_response(
                 &mut stream,
                 "200 OK",
@@ -905,6 +905,7 @@ where
                         "index": f.index,
                         "name": f.name,
                         "size": f.size,
+                        "is_image": image_mime_for_path(&f.path).is_some(),
                     })
                 })
                 .collect();
@@ -916,6 +917,39 @@ where
                 &body,
             )
             .await?;
+        }
+        ("GET", p) if p.starts_with("/preview/") => {
+            let idx_str = &p["/preview/".len()..];
+            let Ok(idx) = idx_str.parse::<usize>() else {
+                write_simple_response(&mut stream, "400 Bad Request", "text/plain", b"Invalid index")
+                    .await?;
+                return Ok(());
+            };
+            let file_opt = shared_files.read().unwrap().get(idx).cloned();
+            let Some(file_entry) = file_opt else {
+                write_simple_response(&mut stream, "404 Not Found", "text/plain", b"File not found")
+                    .await?;
+                return Ok(());
+            };
+            let Some(mime) = image_mime_for_path(&file_entry.path) else {
+                write_simple_response(&mut stream, "415 Unsupported Media Type", "text/plain", b"Not an image")
+                    .await?;
+                return Ok(());
+            };
+            if file_entry.size > 15 * 1024 * 1024 {
+                write_simple_response(&mut stream, "413 Payload Too Large", "text/plain", b"Preview too large")
+                    .await?;
+                return Ok(());
+            }
+            match tokio::fs::read(&file_entry.path).await {
+                Ok(bytes) => {
+                    write_simple_response(&mut stream, "200 OK", mime, &bytes).await?;
+                }
+                Err(_) => {
+                    write_simple_response(&mut stream, "404 Not Found", "text/plain", b"File unavailable")
+                        .await?;
+                }
+            }
         }
         ("GET", p) if p.starts_with("/download/") => {
             let idx_str = &p["/download/".len()..];
@@ -1447,6 +1481,20 @@ where
     write_simple_response(stream, "200 OK", "text/html; charset=utf-8", html.as_bytes()).await
 }
 
+fn image_mime_for_path(path: &str) -> Option<&'static str> {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|s| s.to_str())?
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        _ => None,
+    }
+}
+
 fn escape_html(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -1534,7 +1582,7 @@ setTimeout(poll, 60);
     )
 }
 
-fn render_mobile_page(token: &str, is_https: bool) -> String {
+fn render_mobile_page(token: &str, is_https: bool, expires_at: u64) -> String {
     let https_badge = if is_https {
         format!(
             r##"<div class="meta" style="margin-top:6px;color:#34D399">🔒 HTTPS cục bộ đang bật (Clipboard 1 chạm &amp; Share PWA sẵn sàng) • <a href="/ca.crt?token={token}" style="color:#67E8F9">Tải chứng chỉ (.crt)</a></div>"##,
@@ -1577,6 +1625,12 @@ fn render_mobile_page(token: &str, is_https: bool) -> String {
   textarea {{ width:100%; min-height:74px; border-radius:10px; border:1px solid rgba(148,163,184,0.2); background:#060911; color:#F1F5F9; padding:10px; font-size:13px; font-family:inherit; resize:vertical; }}
   .toggle {{ display:flex; align-items:center; justify-content:space-between; gap:10px; margin-top:10px; padding-top:10px; border-top:1px solid rgba(148,163,184,0.12); font-size:12px; color:#CBD5E1; }}
   .toggle input {{ width:18px; height:18px; accent-color:#00D4FF; cursor:pointer; }}
+  .pill-row {{ display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; margin-top:10px; }}
+  .pill {{ display:inline-flex; align-items:center; gap:6px; border-radius:999px; padding:4px 10px; font-size:11px; font-weight:600; font-variant-numeric:tabular-nums; background:rgba(15,23,42,0.9); border:1px solid rgba(148,163,184,0.2); color:#CBD5E1; }}
+  .pill-warn {{ background:rgba(245,158,11,0.15); border-color:rgba(245,158,11,0.55); color:#FDE68A; }}
+  .pill-expired {{ background:rgba(244,63,94,0.15); border-color:rgba(244,63,94,0.5); color:#FDA4AF; }}
+  .thumb {{ width:46px; height:46px; border-radius:9px; object-fit:cover; border:1px solid rgba(148,163,184,0.25); flex-shrink:0; background:#0F172A; }}
+  .expiry-banner {{ display:none; margin-top:10px; padding:10px 12px; border-radius:10px; background:rgba(245,158,11,0.12); border:1px solid rgba(245,158,11,0.45); color:#FDE68A; font-size:12px; }}
 </style>
 </head>
 <body>
@@ -1588,6 +1642,16 @@ fn render_mobile_page(token: &str, is_https: bool) -> String {
         <p class="sub" style="margin-bottom:0">PWA 2 chiều LAN • Gửi ảnh/video gốc không nén &amp; Clipboard.</p>
       </div>
       <button id="installBtn" class="btn-sec" style="display:none">Cài PWA</button>
+    </div>
+    <div class="pill-row">
+      <div id="sessionTimer" class="pill">⏳ Phiên QR: --:--</div>
+      <div id="queueStatus" class="pill">↑ 0 đang gửi • ↓ 0 đang tải</div>
+    </div>
+    <div id="expiryWarn" class="expiry-banner">
+      <div class="row">
+        <span>⚠ Phiên sắp hết hạn! Hãy bấm tạo mã QR mới trên máy tính để không bị ngắt kết nối.</span>
+        <button class="btn-sec" onclick="window.location.reload()" style="flex-shrink:0">Kiểm tra</button>
+      </div>
     </div>
     <label class="toggle">
       <span>Ghi nhớ trình duyệt này trong 24h</span>
@@ -1631,6 +1695,42 @@ fn render_mobile_page(token: &str, is_https: bool) -> String {
 </div>
 <script>
 const TOKEN = "{token}";
+const EXPIRES_AT = {expires_at};
+let activeUploads = 0;
+let activeDownloads = 0;
+
+function updateQueueStatus() {{
+  const el = document.getElementById("queueStatus");
+  if (!el) return;
+  el.textContent = `↑ ${{activeUploads}} đang gửi • ↓ ${{activeDownloads}} đang tải`;
+  el.style.borderColor = (activeUploads + activeDownloads > 0)
+    ? "rgba(0,212,255,0.5)"
+    : "rgba(148,163,184,0.2)";
+}}
+
+function updateSessionTimer() {{
+  const timerEl = document.getElementById("sessionTimer");
+  const warnEl = document.getElementById("expiryWarn");
+  if (!timerEl) return;
+  const rem = Math.max(0, EXPIRES_AT - Math.floor(Date.now() / 1000));
+  const mm = String(Math.floor(rem / 60)).padStart(2, "0");
+  const ss = String(rem % 60).padStart(2, "0");
+  timerEl.className = "pill";
+  if (rem === 0) {{
+    timerEl.textContent = "⏳ Phiên QR đã hết hạn";
+    timerEl.classList.add("pill-expired");
+    if (warnEl) warnEl.style.display = "block";
+  }} else if (rem < 60) {{
+    timerEl.textContent = `⚠ Sắp hết hạn: ${{mm}}:${{ss}}`;
+    timerEl.classList.add("pill-warn");
+    if (warnEl) warnEl.style.display = "block";
+  }} else {{
+    timerEl.textContent = `⏳ Phiên QR còn: ${{mm}}:${{ss}}`;
+    if (warnEl) warnEl.style.display = "none";
+  }}
+}}
+updateSessionTimer();
+setInterval(updateSessionTimer, 1000);
 function getBrowserId() {{
   try {{
     let id = localStorage.getItem("ljruidrop_browser_id");
@@ -1694,6 +1794,8 @@ document.getElementById("picker").addEventListener("change", async (e) => {{
 
 function uploadOne(file) {{
   return new Promise((resolve) => {{
+    activeUploads++;
+    updateQueueStatus();
     const box = document.createElement("div");
     box.className = "item";
     box.innerHTML = `<div class="row"><span class="name"></span><span class="meta pct">0%</span></div><div class="bar"><div class="fill"></div></div>`;
@@ -1723,15 +1825,25 @@ function uploadOne(file) {{
         pct.textContent = "Lỗi " + xhr.status;
         pct.style.color = "#FB7185";
       }}
+      activeUploads = Math.max(0, activeUploads - 1);
+      updateQueueStatus();
       resolve();
     }};
-    xhr.onerror = () => {{ pct.textContent = "Mất kết nối"; pct.style.color = "#FB7185"; resolve(); }};
+    xhr.onerror = () => {{
+      pct.textContent = "Mất kết nối";
+      pct.style.color = "#FB7185";
+      activeUploads = Math.max(0, activeUploads - 1);
+      updateQueueStatus();
+      resolve();
+    }};
     xhr.send(file);
   }});
 }}
 
 async function downloadWithProgress(f, btnEl, statusEl, fillEl, barEl) {{
   const url = `/download/${{f.index}}?token=${{encodeURIComponent(TOKEN)}}&bid=${{encodeURIComponent(BID)}}`;
+  activeDownloads++;
+  updateQueueStatus();
   btnEl.disabled = true;
   btnEl.textContent = "Đang tải...";
   barEl.style.display = "block";
@@ -1773,6 +1885,8 @@ async function downloadWithProgress(f, btnEl, statusEl, fillEl, barEl) {{
     statusEl.textContent = "Tải lỗi: " + err;
     btnEl.textContent = "Thử lại";
   }} finally {{
+    activeDownloads = Math.max(0, activeDownloads - 1);
+    updateQueueStatus();
     btnEl.disabled = false;
   }}
 }}
@@ -1796,6 +1910,20 @@ async function loadFiles() {{
       el.className = "item";
       const top = document.createElement("div");
       top.className = "row";
+      const leftWrap = document.createElement("div");
+      leftWrap.style.display = "flex";
+      leftWrap.style.alignItems = "center";
+      leftWrap.style.gap = "10px";
+      leftWrap.style.minWidth = "0";
+      leftWrap.style.flex = "1";
+      if (f.is_image) {{
+        const thumb = document.createElement("img");
+        thumb.className = "thumb";
+        thumb.alt = f.name;
+        thumb.src = `/preview/${{f.index}}?token=${{encodeURIComponent(TOKEN)}}&bid=${{encodeURIComponent(BID)}}`;
+        thumb.onerror = () => {{ thumb.style.display = "none"; }};
+        leftWrap.appendChild(thumb);
+      }}
       const info = document.createElement("div");
       info.style.minWidth = "0";
       const nm = document.createElement("div");
@@ -1805,6 +1933,7 @@ async function loadFiles() {{
       sz.className = "meta";
       sz.textContent = fmt(f.size);
       info.appendChild(nm); info.appendChild(sz);
+      leftWrap.appendChild(info);
       const btn = document.createElement("button");
       btn.className = "dl";
       btn.textContent = "Tải về";
@@ -1815,7 +1944,7 @@ async function loadFiles() {{
       fill.className = "fill";
       bar.appendChild(fill);
       btn.onclick = () => downloadWithProgress(f, btn, sz, fill, bar);
-      top.appendChild(info); top.appendChild(btn);
+      top.appendChild(leftWrap); top.appendChild(btn);
       el.appendChild(top); el.appendChild(bar);
       root.appendChild(el);
     }}
@@ -1919,7 +2048,8 @@ loadClipboard();
 </body>
 </html>"##,
         token = token,
-        https_badge = https_badge
+        https_badge = https_badge,
+        expires_at = expires_at
     )
 }
 
@@ -2320,6 +2450,86 @@ mod tests {
             b"Hello from mobile Share sheet!"
         );
         assert_eq!(*received_clip.read().unwrap(), "https://example.com/shared");
+
+        handle.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn web_drop_serves_image_preview_and_countdown_timer() {
+        let dir = std::env::temp_dir().join(format!("ljruidrop_webdrop_prev_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let img_path = dir.join("sample.png");
+        // Minimal valid 1x1 PNG bytes
+        let png_bytes: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        fs::write(&img_path, png_bytes).unwrap();
+
+        let handle = start_web_drop_server(
+            "127.0.0.1".to_string(),
+            0,
+            false,
+            dir.join("data"),
+            dir.join("downloads"),
+            false,
+            vec![img_path.to_string_lossy().to_string()],
+            String::new(),
+            WEB_DROP_TTL_SECS,
+            Arc::new(|_, _| {}),
+            Arc::new(|_| {}),
+            Arc::new(|_| {}),
+            Arc::new(|| {}),
+        )
+        .await
+        .unwrap();
+
+        let port = handle.info.port;
+        let tok = handle.info.token.clone();
+
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s.write_all(format!("GET /?token={} HTTP/1.1\r\nHost: localhost\r\n\r\n", tok).as_bytes())
+            .await
+            .unwrap();
+        let mut _dump = Vec::new();
+        s.read_to_end(&mut _dump).await.unwrap();
+        handle.set_device_approval("127.0.0.1", true);
+
+        // Mobile HTML contains countdown & queue status
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s.write_all(format!("GET /?token={} HTTP/1.1\r\nHost: localhost\r\n\r\n", tok).as_bytes())
+            .await
+            .unwrap();
+        let mut page = Vec::new();
+        s.read_to_end(&mut page).await.unwrap();
+        let page_str = String::from_utf8_lossy(&page);
+        assert!(page_str.contains("sessionTimer"));
+        assert!(page_str.contains("queueStatus"));
+
+        // /api/files marks image as is_image=true and /preview/0 serves image/png
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s.write_all(
+            format!("GET /api/files?token={} HTTP/1.1\r\nHost: localhost\r\n\r\n", tok).as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut files_resp = Vec::new();
+        s.read_to_end(&mut files_resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&files_resp).contains(r#""is_image":true"#));
+
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s.write_all(
+            format!("GET /preview/0?token={} HTTP/1.1\r\nHost: localhost\r\n\r\n", tok).as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut prev_resp = Vec::new();
+        s.read_to_end(&mut prev_resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&prev_resp).contains("Content-Type: image/png"));
 
         handle.shutdown();
         let _ = fs::remove_dir_all(&dir);

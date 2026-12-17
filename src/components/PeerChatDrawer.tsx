@@ -4,14 +4,22 @@ import {
   Code2,
   Copy,
   ExternalLink,
+  FileCode2,
+  KeyRound,
   Laptop,
   MessageSquareText,
   Send,
   ShieldCheck,
+  Terminal,
   Trash2,
   X,
 } from "lucide-react";
-import { formatTimestamp, type PeerChatMessage, type PeerInfo } from "../types";
+import {
+  detectSmartTextContext,
+  formatTimestamp,
+  type PeerChatMessage,
+  type PeerInfo,
+} from "../types";
 
 interface Props {
   open: boolean;
@@ -22,6 +30,7 @@ interface Props {
   onClose: () => void;
   onSelectPeer: (peerId: string) => void;
   onSendMessage: (peerId: string, text: string) => Promise<void>;
+  onSendTextAsFile: (peerId: string, fileName: string, content: string) => Promise<void>;
   onClearPeerChat: (peerId: string) => void;
   onOpenExternalUrl: (url: string) => void;
   onNotify: (text: string, kind?: "info" | "error") => void;
@@ -82,6 +91,7 @@ export function PeerChatDrawer({
   onClose,
   onSelectPeer,
   onSendMessage,
+  onSendTextAsFile,
   onClearPeerChat,
   onOpenExternalUrl,
   onNotify,
@@ -214,6 +224,7 @@ export function PeerChatDrawer({
             messages.map((msg) => {
               const isSent = msg.direction === "sent";
               const segments = parseMessageSegments(msg.text);
+              const smartCtx = detectSmartTextContext(msg.text);
               return (
                 <div
                   key={msg.id}
@@ -240,18 +251,38 @@ export function PeerChatDrawer({
                                   <Code2 className="h-3 w-3 text-[#00D4FF]" />
                                   {seg.lang}
                                 </span>
-                                <button
-                                  type="button"
-                                  onClick={() => void copyText(codeCopyKey, seg.content)}
-                                  className="inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-cyan-300 hover:bg-slate-800"
-                                >
-                                  {copiedId === codeCopyKey ? (
-                                    <Check className="h-3 w-3 text-emerald-400" />
-                                  ) : (
-                                    <Copy className="h-3 w-3" />
+                                <div className="flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => void copyText(codeCopyKey, seg.content)}
+                                    className="inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-cyan-300 hover:bg-slate-800"
+                                  >
+                                    {copiedId === codeCopyKey ? (
+                                      <Check className="h-3 w-3 text-emerald-400" />
+                                    ) : (
+                                      <Copy className="h-3 w-3" />
+                                    )}
+                                    {copiedId === codeCopyKey ? "Đã copy" : "Copy code"}
+                                  </button>
+                                  {peer?.online && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        void onSendTextAsFile(
+                                          peer.device_id,
+                                          seg.lang && seg.lang !== "code"
+                                            ? `snippet.${seg.lang}`
+                                            : "snippet.code",
+                                          seg.content,
+                                        )
+                                      }
+                                      className="inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-emerald-300 hover:bg-slate-800"
+                                    >
+                                      <FileCode2 className="h-3 w-3" />
+                                      Gửi file
+                                    </button>
                                   )}
-                                  {copiedId === codeCopyKey ? "Đã copy" : "Copy code"}
-                                </button>
+                                </div>
                               </div>
                               <pre className="overflow-x-auto p-2.5 font-mono text-[11px] text-cyan-100">
                                 <code>{seg.content}</code>
@@ -279,6 +310,54 @@ export function PeerChatDrawer({
                         return <span key={idx}>{seg.content}</span>;
                       })}
                     </div>
+
+                    {/* Smart Context Actions (OTP / Command / File Export) */}
+                    {(smartCtx.otpOrToken || smartCtx.shortCommand || (smartCtx.isCodeOrLong && peer?.online)) && (
+                      <div className="mt-2 flex flex-wrap items-center gap-1.5 border-t border-slate-700/40 pt-1.5">
+                        {smartCtx.otpOrToken && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void copyText(`${msg.id}-otp`, smartCtx.otpOrToken!);
+                              onNotify(`Đã copy mã ${smartCtx.otpOrToken} vào Clipboard`);
+                            }}
+                            className="inline-flex cursor-pointer items-center gap-1 rounded-md bg-emerald-500/20 px-2 py-0.5 text-[10px] font-semibold text-emerald-200 hover:bg-emerald-500/30"
+                          >
+                            <KeyRound className="h-2.5 w-2.5" />
+                            Copy mã {smartCtx.otpOrToken}
+                          </button>
+                        )}
+                        {smartCtx.shortCommand && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void copyText(`${msg.id}-cmd`, smartCtx.shortCommand!);
+                              onNotify("Đã copy lệnh vào Clipboard — sẵn sàng dán Terminal");
+                            }}
+                            className="inline-flex cursor-pointer items-center gap-1 rounded-md bg-amber-500/20 px-2 py-0.5 text-[10px] font-semibold text-amber-200 hover:bg-amber-500/30"
+                          >
+                            <Terminal className="h-2.5 w-2.5" />
+                            Copy lệnh dùng ngay
+                          </button>
+                        )}
+                        {smartCtx.isCodeOrLong && peer?.online && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void onSendTextAsFile(
+                                peer.device_id,
+                                smartCtx.suggestedFilename,
+                                msg.text,
+                              )
+                            }
+                            className="inline-flex cursor-pointer items-center gap-1 rounded-md bg-cyan-500/18 px-2 py-0.5 text-[10px] font-semibold text-cyan-200 hover:bg-cyan-500/28"
+                          >
+                            <FileCode2 className="h-2.5 w-2.5" />
+                            Gửi thành {smartCtx.suggestedFilename}
+                          </button>
+                        )}
+                      </div>
+                    )}
 
                     <div className="mt-1.5 flex items-center justify-between gap-3 text-[10px] text-slate-400">
                       <span>{formatTimestamp(msg.timestamp)}</span>

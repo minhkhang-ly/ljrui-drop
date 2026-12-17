@@ -4,7 +4,9 @@ use arboard::{Clipboard, ImageData};
 use base64::Engine as _;
 use core_crypto::{derive_room_psk, network_psk_fingerprint};
 use core_transfer::discovery::now_unix;
-use core_transfer::engine::{TransferEngine, TransferHistoryItem};
+use core_transfer::engine::{
+    evaluate_smart_rule, SmartRuleConfig, TransferEngine, TransferHistoryItem,
+};
 use platform_bridge::{native_platform, NativePlatform, PlatformProvider};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -37,6 +39,14 @@ pub fn default_sync_ignores() -> Vec<String> {
     ]
 }
 
+fn default_sync_mode() -> String {
+    "bidirectional".to_string()
+}
+
+fn default_min_free_gb() -> u64 {
+    2
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncPairConfig {
     pub id: String,
@@ -48,6 +58,34 @@ pub struct SyncPairConfig {
     pub ignore_patterns: Vec<String>,
     #[serde(default)]
     pub sync_deletes: bool,
+    #[serde(default = "default_sync_mode")]
+    pub sync_mode: String, // "bidirectional" | "push_only" | "pull_only"
+    #[serde(default = "default_min_free_gb")]
+    pub min_free_disk_gb: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConfigProfile {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub room_passphrase: String,
+    #[serde(default)]
+    pub download_dir: String,
+    #[serde(default)]
+    pub hot_drop_dir: String,
+    #[serde(default)]
+    pub strict_tofu: bool,
+    #[serde(default)]
+    pub focus_mode: bool,
+}
+
+pub fn match_smart_rule<'a>(
+    rules: &'a [SmartRuleConfig],
+    file_name: &str,
+    size_bytes: u64,
+) -> Option<&'a SmartRuleConfig> {
+    evaluate_smart_rule(rules, file_name, size_bytes)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -87,6 +125,12 @@ pub struct AppSettings {
     pub sync_pairs: Vec<SyncPairConfig>,
     #[serde(default)]
     pub focus_mode: bool,
+    #[serde(default)]
+    pub smart_rules: Vec<SmartRuleConfig>,
+    #[serde(default)]
+    pub config_profiles: Vec<ConfigProfile>,
+    #[serde(default)]
+    pub active_profile_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -447,6 +491,9 @@ impl AppState {
             strict_tofu: false,
             sync_pairs: Vec::new(),
             focus_mode: false,
+            smart_rules: Vec::new(),
+            config_profiles: Vec::new(),
+            active_profile_id: None,
         }
     }
 

@@ -13,6 +13,7 @@ import {
   GripVertical,
   HardDriveDownload,
   MessageSquareText,
+  Repeat,
   Search,
   Trash2,
 } from "lucide-react";
@@ -21,15 +22,18 @@ import {
   formatBytes,
   formatTimestamp,
   type IncompleteTransferInfo,
+  type PeerInfo,
   type TransferHistoryItem,
 } from "../types";
 
 interface Props {
   items: TransferHistoryItem[];
   incompleteTransfers: IncompleteTransferInfo[];
+  selectedOnlinePeers: PeerInfo[];
   onOpenFolder: (path?: string) => void;
   onOpenFile: (path: string) => void;
   onOpenUrl: (url: string) => void;
+  onResendItem: (item: TransferHistoryItem) => Promise<void>;
   onClearHistory: () => Promise<void>;
   onDiscardIncomplete: (checkpointPath: string) => Promise<void>;
 }
@@ -66,14 +70,18 @@ function ImageThumbnail({ path }: { path: string }) {
 export function HistoryView({
   items,
   incompleteTransfers,
+  selectedOnlinePeers,
   onOpenFolder,
   onOpenFile,
   onOpenUrl,
+  onResendItem,
   onClearHistory,
   onDiscardIncomplete,
 }: Props) {
   const [query, setQuery] = useState("");
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [copiedPathId, setCopiedPathId] = useState<string | null>(null);
+  const [resendingId, setResendingId] = useState<string | null>(null);
   const [clearing, setClearing] = useState(false);
   const [discardingPath, setDiscardingPath] = useState<string | null>(null);
 
@@ -126,6 +134,26 @@ export function HistoryView({
       setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1500);
     } catch {
       // ignore
+    }
+  }
+
+  async function copySavedPath(id: string, path: string) {
+    try {
+      await navigator.clipboard.writeText(path);
+      setCopiedPathId(id);
+      setTimeout(() => setCopiedPathId((prev) => (prev === id ? null : prev)), 1500);
+    } catch {
+      // ignore
+    }
+  }
+
+  async function handleResend(item: TransferHistoryItem) {
+    if (resendingId) return;
+    setResendingId(item.id);
+    try {
+      await onResendItem(item);
+    } finally {
+      setResendingId(null);
     }
   }
 
@@ -306,10 +334,20 @@ export function HistoryView({
                       {item.avg_speed_mbps > 0 && ` • ${item.avg_speed_mbps.toFixed(1)} MB/s`} •{" "}
                       {formatTimestamp(item.timestamp)}
                     </p>
+                    {item.quick_text && (
+                      <p className="mt-1 line-clamp-2 rounded-lg border border-slate-800/80 bg-[#060911]/80 px-2.5 py-1 font-mono text-[11px] break-all text-slate-300">
+                        {item.quick_text}
+                      </p>
+                    )}
+                    {!item.quick_text && openPath && (
+                      <p className="mt-0.5 truncate font-mono text-[10px] text-slate-500">
+                        {openPath}
+                      </p>
+                    )}
                   </div>
                 </div>
 
-                <div className="flex shrink-0 items-center gap-1.5">
+                <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                   {item.quick_text && (
                     <>
                       <button
@@ -335,6 +373,37 @@ export function HistoryView({
                         </button>
                       )}
                     </>
+                  )}
+                  {(openPath || item.quick_text) && (
+                    <button
+                      type="button"
+                      disabled={selectedOnlinePeers.length === 0 || resendingId === item.id}
+                      onClick={() => void handleResend(item)}
+                      title={
+                        selectedOnlinePeers.length > 0
+                          ? `Gửi lại sang ${selectedOnlinePeers.map((p) => p.alias || p.device_name).join(", ")}`
+                          : "Chọn thiết bị trực tuyến ở cột trái để gửi lại"
+                      }
+                      className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-cyan-500/15 px-2.5 py-1.5 text-xs font-medium text-cyan-200 transition hover:bg-cyan-500/25 disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      <Repeat className="h-3.5 w-3.5" />
+                      {resendingId === item.id ? "Đang gửi..." : "Gửi lại"}
+                    </button>
+                  )}
+                  {openPath && !item.is_clipboard && (
+                    <button
+                      type="button"
+                      onClick={() => void copySavedPath(item.id, openPath)}
+                      title="Copy đường dẫn tệp"
+                      className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg bg-slate-800/80 px-2.5 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-cyan-500/20 hover:text-cyan-200"
+                    >
+                      {copiedPathId === item.id ? (
+                        <Check className="h-3.5 w-3.5 text-emerald-400" />
+                      ) : (
+                        <Copy className="h-3.5 w-3.5" />
+                      )}
+                      {copiedPathId === item.id ? "Đã copy" : "Copy đường dẫn"}
+                    </button>
                   )}
                   {!item.is_clipboard && (
                     <button

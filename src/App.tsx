@@ -13,10 +13,12 @@ import {
   Clipboard,
   Copy,
   ExternalLink,
+  FileCode2,
   FileUp,
   FolderSync,
   FolderUp,
   History,
+  KeyRound,
   Laptop,
   Link2,
   Maximize2,
@@ -36,6 +38,7 @@ import {
   Shield,
   ShieldAlert,
   ShieldCheck,
+  Terminal,
   Wifi,
   X,
   Zap,
@@ -55,7 +58,7 @@ import { SettingsView } from "./components/SettingsView";
 import { SpeedSparkline } from "./components/SpeedSparkline";
 import { WebDropModal } from "./components/WebDropModal";
 import {
-  extractFirstHttpUrl,
+  detectSmartTextContext,
   formatBytes,
   formatEta,
   type AppSettings,
@@ -63,6 +66,7 @@ import {
   type ClipboardHistoryItem,
   type ClipboardNotice,
   type DeviceInfo,
+  type DiagnosticBundleReport,
   type GithubUpdateInfo,
   type GithubUpdateProgress,
   type IncomingOfferEvent,
@@ -87,7 +91,7 @@ const MAX_SPARKLINE_SAMPLES = 24;
 
 export default function App() {
   const [license, setLicense] = useState<LicenseStatus | null>(null);
-  const [appVersion, setAppVersion] = useState("1.7.0");
+  const [appVersion, setAppVersion] = useState("1.8.0");
   const [deviceInfo, setDeviceInfo] = useState<DeviceInfo | null>(null);
   const [peers, setPeers] = useState<PeerInfo[]>([]);
   const [selectedPeerIds, setSelectedPeerIds] = useState<string[]>([]);
@@ -345,6 +349,11 @@ export default function App() {
         ),
       );
       unsubs.push(
+        await listen<GithubUpdateInfo>("ljruidrop://github-update-available", (e) =>
+          setGithubUpdate(e.payload),
+        ),
+      );
+      unsubs.push(
         await listen<{ peer_id: string; peer_name: string; pin: string }>(
           "ljruidrop://pairing-pin-display",
           (e) => setPinDisplay(e.payload),
@@ -400,6 +409,19 @@ export default function App() {
       unsubs.push(
         await listen<ClipboardNotice>("ljruidrop://clipboard-received", (e) => {
           if (soundEnabledRef.current) playNotificationSound();
+          const textBody = e.payload.full_text ?? (!e.payload.mime.startsWith("image/") ? e.payload.preview : null);
+          if (textBody) {
+            const ctx = detectSmartTextContext(textBody);
+            if (ctx.url || ctx.otpOrToken || ctx.shortCommand || ctx.isCodeOrLong) {
+              setReceivedNote({
+                transfer_id: e.payload.transfer_id,
+                peer_id: e.payload.peer_id,
+                peer_name: `${e.payload.peer_name} (Clipboard)`,
+                text: textBody,
+                timestamp: Math.floor(Date.now() / 1000),
+              });
+            }
+          }
           showToast(
             `Đã chép vào Clipboard từ ${e.payload.peer_name}: ${e.payload.preview}`,
           );
@@ -563,8 +585,8 @@ export default function App() {
     [transfers],
   );
 
-  const receivedNoteUrl = useMemo(
-    () => (receivedNote ? extractFirstHttpUrl(receivedNote.text) : null),
+  const receivedNoteContext = useMemo(
+    () => (receivedNote ? detectSmartTextContext(receivedNote.text) : null),
     [receivedNote],
   );
 
@@ -755,6 +777,65 @@ export default function App() {
     } finally {
       setSendingNote(false);
     }
+  }
+
+  async function handleSendTextAsFile(peerId: string, fileName: string, content: string) {
+    try {
+      await invoke<string>("send_text_as_file", { peerId, fileName, content });
+      showToast(`Đã đóng gói và gửi ${fileName}`);
+    } catch (err) {
+      showToast(`Gửi tệp đoạn mã thất bại: ${String(err)}`, "error");
+    }
+  }
+
+  async function handleResendHistoryItem(item: TransferHistoryItem) {
+    if (selectedOnlinePeers.length === 0) {
+      showToast("Vui lòng chọn ít nhất một thiết bị đang trực tuyến ở cột trái.", "error");
+      return;
+    }
+    if (item.quick_text) {
+      const results = await Promise.allSettled(
+        selectedOnlinePeers.map((peer) =>
+          invoke<string>("send_quick_text", {
+            peerId: peer.device_id,
+            text: item.quick_text!,
+          }),
+        ),
+      );
+      const ok = results.filter((r) => r.status === "fulfilled").length;
+      if (ok > 0) {
+        showToast(`Đã gửi lại ghi chú sang ${ok} máy`);
+      } else {
+        showToast("Gửi lại ghi chú thất bại", "error");
+      }
+      return;
+    }
+    if (item.saved_paths.length > 0) {
+      await triggerSendPaths(
+        selectedOnlinePeers.map((p) => p.device_id),
+        item.saved_paths,
+      );
+    }
+  }
+
+  async function handleApplyConfigProfile(profileId: string) {
+    try {
+      const saved = await invoke<AppSettings>("apply_config_profile", { profileId });
+      setSettings(saved);
+      const profName =
+        saved.config_profiles.find((p) => p.id === profileId)?.name ?? "hồ sơ";
+      showToast(`Đã chuyển sang hồ sơ "${profName}"`);
+    } catch (err) {
+      showToast(`Không thể áp dụng hồ sơ: ${String(err)}`, "error");
+    }
+  }
+
+  async function handleExportDiagnosticBundle(savePath?: string): Promise<DiagnosticBundleReport> {
+    const report = await invoke<DiagnosticBundleReport>("export_diagnostic_bundle", {
+      savePath: savePath ?? null,
+    });
+    showToast(`Đã xuất báo cáo chẩn đoán ẩn danh`);
+    return report;
   }
 
   async function handleCopyReceivedNote() {
@@ -1698,7 +1779,7 @@ export default function App() {
                           : "Chọn thiết bị ở cột trái, sau đó kéo-thả tệp/thư mục vào đây"}
                   </h2>
                   <p className="mt-0.5 text-xs text-slate-400">
-                    {adaptiveStreams} luồng TCP thích ứng • Smart Bypass LZ4 • Session Rekey mỗi 1 GB • BLAKE3
+                    {adaptiveStreams} luồng TCP thích ứng • Hàng đợi ưu tiên (&lt; 8 MB trước) • Smart Bypass LZ4 • BLAKE3
                   </p>
 
                   <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
@@ -1792,7 +1873,7 @@ export default function App() {
                         </p>
                         <p className="mt-0.5 break-all text-slate-100">{receivedNote.text}</p>
                       </div>
-                      <div className="flex shrink-0 items-center gap-1.5">
+                      <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                         <button
                           type="button"
                           onClick={handleCopyReceivedNote}
@@ -1805,14 +1886,66 @@ export default function App() {
                           )}
                           {copiedNote ? "Đã copy" : "Copy"}
                         </button>
-                        {receivedNoteUrl && (
+                        {receivedNoteContext?.url && (
                           <button
                             type="button"
-                            onClick={() => handleOpenExternalUrl(receivedNoteUrl)}
+                            onClick={() => handleOpenExternalUrl(receivedNoteContext.url!)}
                             className="inline-flex cursor-pointer items-center gap-1 rounded-md bg-cyan-500/20 px-2 py-1 text-[11px] font-semibold text-cyan-200 hover:bg-cyan-500/30"
                           >
                             <ExternalLink className="h-3 w-3" />
-                            Mở Link
+                            Mở trình duyệt
+                          </button>
+                        )}
+                        {receivedNoteContext?.otpOrToken && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void navigator.clipboard
+                                .writeText(receivedNoteContext.otpOrToken!)
+                                .then(() =>
+                                  showToast(
+                                    `Đã copy mã ${receivedNoteContext.otpOrToken} vào Clipboard`,
+                                  ),
+                                )
+                                .catch(() => {});
+                            }}
+                            className="inline-flex cursor-pointer items-center gap-1 rounded-md bg-emerald-500/20 px-2 py-1 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/30"
+                          >
+                            <KeyRound className="h-3 w-3" />
+                            Copy mã {receivedNoteContext.otpOrToken}
+                          </button>
+                        )}
+                        {receivedNoteContext?.shortCommand && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void navigator.clipboard
+                                .writeText(receivedNoteContext.shortCommand!)
+                                .then(() =>
+                                  showToast("Đã copy lệnh vào Clipboard — sẵn sàng dán Terminal"),
+                                )
+                                .catch(() => {});
+                            }}
+                            className="inline-flex cursor-pointer items-center gap-1 rounded-md bg-amber-500/20 px-2 py-1 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/30"
+                          >
+                            <Terminal className="h-3 w-3" />
+                            Copy &amp; dùng ngay
+                          </button>
+                        )}
+                        {receivedNoteContext?.isCodeOrLong && selectedOnlinePeers[0] && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleSendTextAsFile(
+                                selectedOnlinePeers[0].device_id,
+                                receivedNoteContext.suggestedFilename,
+                                receivedNote.text,
+                              )
+                            }
+                            className="inline-flex cursor-pointer items-center gap-1 rounded-md bg-cyan-500/18 px-2 py-1 text-[11px] font-semibold text-cyan-200 hover:bg-cyan-500/28"
+                          >
+                            <FileCode2 className="h-3 w-3" />
+                            Gửi thành {receivedNoteContext.suggestedFilename}
                           </button>
                         )}
                         <button
@@ -1968,9 +2101,11 @@ export default function App() {
               <HistoryView
                 items={history}
                 incompleteTransfers={incompleteTransfers}
+                selectedOnlinePeers={selectedOnlinePeers}
                 onOpenFolder={handleOpenFolder}
                 onOpenFile={handleOpenFile}
                 onOpenUrl={handleOpenExternalUrl}
+                onResendItem={handleResendHistoryItem}
                 onClearHistory={handleClearHistory}
                 onDiscardIncomplete={handleDiscardIncomplete}
               />
@@ -2003,6 +2138,8 @@ export default function App() {
                 onTriggerFolderSync={handleTriggerFolderSync}
                 onRefreshSyncLogs={handleRefreshSyncLogs}
                 onRunLanBenchmark={handleRunLanBenchmark}
+                onApplyConfigProfile={handleApplyConfigProfile}
+                onExportDiagnosticBundle={handleExportDiagnosticBundle}
                 onOpenDownloadFolder={handleOpenFolder}
                 onOpenExternalUrl={handleOpenExternalUrl}
               />
@@ -2106,6 +2243,7 @@ export default function App() {
         onClose={() => setChatOpen(false)}
         onSelectPeer={(peerId) => openPeerChat(peerId)}
         onSendMessage={handleSendPeerChat}
+        onSendTextAsFile={handleSendTextAsFile}
         onClearPeerChat={(peerId) =>
           setChatByPeer((prev) => ({ ...prev, [peerId]: [] }))
         }

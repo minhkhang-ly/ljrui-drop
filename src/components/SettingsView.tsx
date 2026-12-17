@@ -1,7 +1,8 @@
 import { useState } from "react";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import {
   Activity,
+  BookmarkCheck,
   Check,
   ChevronDown,
   ChevronUp,
@@ -10,6 +11,8 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
+  FileDown,
+  Filter,
   FolderOpen,
   FolderSync,
   Gauge,
@@ -27,10 +30,13 @@ import {
   formatBytes,
   formatTimestamp,
   type AppSettings,
+  type ConfigProfile,
+  type DiagnosticBundleReport,
   type GithubUpdateInfo,
   type GithubUpdateProgress,
   type LanBenchmarkReport,
   type PeerInfo,
+  type SmartRuleConfig,
   type SyncActivityLog,
   type SyncPairConfig,
   type TrustedPeer,
@@ -68,6 +74,8 @@ interface Props {
   onTriggerFolderSync: (pairId?: string) => Promise<void>;
   onRefreshSyncLogs: () => Promise<void>;
   onRunLanBenchmark: (peerId: string, sizeMb: number) => Promise<LanBenchmarkReport>;
+  onApplyConfigProfile: (profileId: string) => Promise<void>;
+  onExportDiagnosticBundle: (savePath?: string) => Promise<DiagnosticBundleReport>;
   onOpenDownloadFolder: (path?: string) => void;
   onOpenExternalUrl: (url: string) => void;
 }
@@ -129,6 +137,8 @@ export function SettingsView({
   onTriggerFolderSync,
   onRefreshSyncLogs,
   onRunLanBenchmark,
+  onApplyConfigProfile,
+  onExportDiagnosticBundle,
   onOpenDownloadFolder,
   onOpenExternalUrl,
 }: Props) {
@@ -137,12 +147,31 @@ export function SettingsView({
   const [passphraseInput, setPassphraseInput] = useState(settings.room_passphrase ?? "");
   const [showPassphrase, setShowPassphrase] = useState(false);
 
+  // Config Profiles state
+  const [newProfileName, setNewProfileName] = useState("");
+
+  // Smart Rules state
+  const [ruleName, setRuleName] = useState("");
+  const [ruleExtFilter, setRuleExtFilter] = useState("");
+  const [ruleMinMb, setRuleMinMb] = useState("");
+  const [ruleMaxMb, setRuleMaxMb] = useState("");
+  const [ruleAction, setRuleAction] = useState<"skip" | "route_dir" | "auto_copy_text">("skip");
+  const [ruleTargetDir, setRuleTargetDir] = useState("");
+
   // Live Folder Sync state
   const [newSyncDir, setNewSyncDir] = useState("");
   const [newSyncPeerId, setNewSyncPeerId] = useState("");
   const [newSyncIgnores, setNewSyncIgnores] = useState(DEFAULT_SYNC_IGNORES.join(", "));
   const [newSyncDeletes, setNewSyncDeletes] = useState(false);
+  const [newSyncMode, setNewSyncMode] = useState<"bidirectional" | "push_only" | "pull_only">(
+    "bidirectional",
+  );
+  const [newMinFreeGb, setNewMinFreeGb] = useState(2);
   const [syncingPairId, setSyncingPairId] = useState<string | null>(null);
+
+  // Diagnostic Bundle state
+  const [exportingDiag, setExportingDiag] = useState(false);
+  const [diagSavedPath, setDiagSavedPath] = useState<string | null>(null);
 
   // LAN Benchmark state
   const onlinePeers = peers.filter((p) => p.online);
@@ -228,6 +257,8 @@ export function SettingsView({
         .map((s) => s.trim())
         .filter(Boolean),
       sync_deletes: newSyncDeletes,
+      sync_mode: newSyncMode,
+      min_free_disk_gb: Math.max(0, Number(newMinFreeGb) || 0),
     };
     setSaving(true);
     try {
@@ -238,6 +269,136 @@ export function SettingsView({
       setNewSyncDir("");
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function updateSyncPairMode(pairId: string, sync_mode: string) {
+    setSaving(true);
+    try {
+      await onUpdateSettings({
+        ...settings,
+        sync_pairs: (settings.sync_pairs ?? []).map((p) =>
+          p.id === pairId ? { ...p, sync_mode } : p,
+        ),
+      });
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function addSmartRule() {
+    const trimmedName = ruleName.trim();
+    if (!trimmedName) return;
+    if (ruleAction === "route_dir" && !ruleTargetDir.trim()) return;
+    const minVal = ruleMinMb.trim() ? Math.max(0, Number(ruleMinMb)) : null;
+    const maxVal = ruleMaxMb.trim() ? Math.max(0, Number(ruleMaxMb)) : null;
+    const nextRule: SmartRuleConfig = {
+      id: `rule-${Date.now().toString(36)}`,
+      name: trimmedName,
+      enabled: true,
+      extension_filter: ruleExtFilter.trim(),
+      min_size_mb: minVal !== null && !Number.isNaN(minVal) ? minVal : null,
+      max_size_mb: maxVal !== null && !Number.isNaN(maxVal) ? maxVal : null,
+      action: ruleAction,
+      target_dir: ruleAction === "route_dir" ? ruleTargetDir.trim() : "",
+    };
+    setSaving(true);
+    try {
+      await onUpdateSettings({
+        ...settings,
+        smart_rules: [...(settings.smart_rules ?? []), nextRule],
+      });
+      setRuleName("");
+      setRuleExtFilter("");
+      setRuleMinMb("");
+      setRuleMaxMb("");
+      setRuleTargetDir("");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function toggleSmartRule(ruleId: string) {
+    setSaving(true);
+    try {
+      await onUpdateSettings({
+        ...settings,
+        smart_rules: (settings.smart_rules ?? []).map((r) =>
+          r.id === ruleId ? { ...r, enabled: !r.enabled } : r,
+        ),
+      });
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function removeSmartRule(ruleId: string) {
+    setSaving(true);
+    try {
+      await onUpdateSettings({
+        ...settings,
+        smart_rules: (settings.smart_rules ?? []).filter((r) => r.id !== ruleId),
+      });
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function saveCurrentAsProfile() {
+    const trimmed = newProfileName.trim();
+    if (!trimmed) return;
+    const profile: ConfigProfile = {
+      id: `prof-${Date.now().toString(36)}`,
+      name: trimmed,
+      room_passphrase: settings.room_passphrase,
+      download_dir: settings.download_dir,
+      hot_drop_dir: settings.hot_drop_dir,
+      strict_tofu: settings.strict_tofu,
+      focus_mode: settings.focus_mode,
+    };
+    setSaving(true);
+    try {
+      await onUpdateSettings({
+        ...settings,
+        config_profiles: [...(settings.config_profiles ?? []), profile],
+        active_profile_id: profile.id,
+      });
+      setNewProfileName("");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function removeProfile(profileId: string) {
+    setSaving(true);
+    try {
+      await onUpdateSettings({
+        ...settings,
+        config_profiles: (settings.config_profiles ?? []).filter((p) => p.id !== profileId),
+        active_profile_id:
+          settings.active_profile_id === profileId ? null : settings.active_profile_id,
+      });
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleExportDiag() {
+    if (exportingDiag) return;
+    setExportingDiag(true);
+    try {
+      const target = await save({
+        title: "Xuất báo cáo chẩn đoán ẩn danh LjruiDrop",
+        defaultPath: `ljruidrop-diagnostic-${Math.floor(Date.now() / 1000)}.json`,
+        filters: [{ name: "JSON", extensions: ["json"] }],
+      });
+      if (target === null) {
+        return;
+      }
+      const res = await onExportDiagnosticBundle(target);
+      setDiagSavedPath(res.saved_path);
+    } finally {
+      setExportingDiag(false);
     }
   }
 
@@ -348,6 +509,85 @@ export function SettingsView({
 
   return (
     <div className="space-y-4 overflow-y-auto pr-1 pb-4">
+      {/* Config Profiles (1-tap quick workspace profiles) */}
+      <div className="glass-panel rounded-2xl p-5">
+        <div className="flex items-center gap-2">
+          <BookmarkCheck className="h-4 w-4 text-[#00D4FF]" />
+          <h3 className="text-sm font-semibold text-white">
+            Hồ sơ cấu hình nhanh (Config Profiles)
+          </h3>
+        </div>
+        <p className="mt-0.5 text-xs text-slate-400">
+          Lưu trạng thái hiện tại (Phòng mạng PSK, Thư mục lưu, Hot Drop, Strict TOFU &amp; Chế độ
+          Tập trung) để chuyển đổi 1 chạm giữa Công ty / Ở nhà / Thuyết trình.
+        </p>
+
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void saveCurrentAsProfile();
+          }}
+          className="mt-3 flex flex-wrap gap-2"
+        >
+          <input
+            type="text"
+            value={newProfileName}
+            onChange={(e) => setNewProfileName(e.target.value)}
+            placeholder="Tên hồ sơ mới (vd: Văn phòng, Nhà riêng, Thuyết trình)..."
+            className="min-w-[200px] flex-1 rounded-xl border border-slate-700/80 bg-[#060911] px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-[#00D4FF] focus:outline-none"
+          />
+          <button
+            type="submit"
+            disabled={saving || !newProfileName.trim()}
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-gradient-to-r from-[#00D4FF] to-[#2563EB] px-3.5 py-2 text-xs font-semibold text-slate-950 transition hover:brightness-110 disabled:opacity-40"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            Lưu hồ sơ hiện tại
+          </button>
+        </form>
+
+        {(settings.config_profiles ?? []).length > 0 && (
+          <div className="mt-3 flex flex-wrap gap-2">
+            {(settings.config_profiles ?? []).map((prof) => {
+              const active = settings.active_profile_id === prof.id;
+              return (
+                <div
+                  key={prof.id}
+                  className={`inline-flex items-center gap-2 rounded-xl border px-3 py-1.5 text-xs ${
+                    active
+                      ? "border-[#00D4FF]/60 bg-cyan-500/15 text-cyan-200"
+                      : "border-slate-800 bg-[#060911]/90 text-slate-200"
+                  }`}
+                >
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() => void onApplyConfigProfile(prof.id)}
+                    className="cursor-pointer font-semibold hover:text-[#00D4FF]"
+                    title={`Áp dụng hồ sơ ${prof.name}`}
+                  >
+                    {active ? `✓ ${prof.name}` : prof.name}
+                  </button>
+                  <span className="text-[10px] text-slate-400">
+                    {prof.strict_tofu ? "TOFU" : "Auto"}
+                    {prof.focus_mode ? " • Focus" : ""}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() => void removeProfile(prof.id)}
+                    className="cursor-pointer text-slate-500 hover:text-rose-300"
+                    title="Xóa hồ sơ"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
       {/* Download folder */}
       <div className="glass-panel rounded-2xl p-5">
         <h3 className="text-sm font-semibold text-white">Thư mục lưu tệp nhận</h3>
@@ -416,6 +656,145 @@ export function SettingsView({
             Mở
           </button>
         </div>
+      </div>
+
+      {/* Smart Rules (Hot Drop & Incoming File Filters) */}
+      <div className="glass-panel rounded-2xl p-5">
+        <div className="flex items-center gap-2">
+          <Filter className="h-4 w-4 text-[#00D4FF]" />
+          <h3 className="text-sm font-semibold text-white">
+            Bộ lọc quy tắc thông minh (Smart Rules)
+          </h3>
+        </div>
+        <p className="mt-0.5 text-xs text-slate-400">
+          Áp dụng tự động trước khi đẩy tệp từ Hot Drop hoặc khi lưu tệp nhận về: bỏ qua tệp rác,
+          chuyển hướng video/tài liệu vào thư mục riêng, hoặc tự copy nội dung tệp văn bản nhỏ.
+        </p>
+
+        <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-12">
+          <input
+            type="text"
+            value={ruleName}
+            onChange={(e) => setRuleName(e.target.value)}
+            placeholder="Tên quy tắc (vd: Bỏ qua .tmp)"
+            className="rounded-xl border border-slate-700/80 bg-[#060911] px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-[#00D4FF] focus:outline-none sm:col-span-3"
+          />
+          <input
+            type="text"
+            value={ruleExtFilter}
+            onChange={(e) => setRuleExtFilter(e.target.value)}
+            placeholder="Đuôi: .mp4,.mkv hoặc *.tmp"
+            className="rounded-xl border border-slate-700/80 bg-[#060911] px-3 py-2 font-mono text-[11px] text-slate-200 placeholder:text-slate-500 focus:border-[#00D4FF] focus:outline-none sm:col-span-3"
+          />
+          <input
+            type="number"
+            min={0}
+            value={ruleMinMb}
+            onChange={(e) => setRuleMinMb(e.target.value)}
+            placeholder="Min MB"
+            className="rounded-xl border border-slate-700/80 bg-[#060911] px-2.5 py-2 text-xs text-slate-200 placeholder:text-slate-500 focus:border-[#00D4FF] focus:outline-none sm:col-span-1"
+          />
+          <input
+            type="number"
+            min={0}
+            value={ruleMaxMb}
+            onChange={(e) => setRuleMaxMb(e.target.value)}
+            placeholder="Max MB"
+            className="rounded-xl border border-slate-700/80 bg-[#060911] px-2.5 py-2 text-xs text-slate-200 placeholder:text-slate-500 focus:border-[#00D4FF] focus:outline-none sm:col-span-1"
+          />
+          <select
+            value={ruleAction}
+            onChange={(e) =>
+              setRuleAction(e.target.value as "skip" | "route_dir" | "auto_copy_text")
+            }
+            className="rounded-xl border border-slate-700/80 bg-[#060911] px-2.5 py-2 text-xs text-slate-100 focus:border-[#00D4FF] focus:outline-none sm:col-span-2"
+          >
+            <option value="skip">Bỏ qua (Skip)</option>
+            <option value="route_dir">Lưu vào thư mục</option>
+            <option value="auto_copy_text">Tự copy text</option>
+          </select>
+          <button
+            type="button"
+            disabled={saving || !ruleName.trim() || (ruleAction === "route_dir" && !ruleTargetDir.trim())}
+            onClick={() => void addSmartRule()}
+            className="inline-flex cursor-pointer items-center justify-center gap-1 rounded-xl bg-gradient-to-r from-[#00D4FF] to-[#2563EB] px-3 py-2 text-xs font-semibold text-slate-950 transition hover:brightness-110 disabled:opacity-40 sm:col-span-2"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            Thêm luật
+          </button>
+        </div>
+
+        {ruleAction === "route_dir" && (
+          <div className="mt-2 flex gap-2">
+            <input
+              type="text"
+              value={ruleTargetDir}
+              onChange={(e) => setRuleTargetDir(e.target.value)}
+              placeholder="Thư mục đích khi khớp quy tắc..."
+              className="min-w-0 flex-1 rounded-xl border border-slate-700/80 bg-[#060911] px-3 py-2 font-mono text-xs text-slate-200 placeholder:text-slate-500 focus:border-[#00D4FF] focus:outline-none"
+            />
+            <button
+              type="button"
+              onClick={async () => {
+                const picked = await open({
+                  directory: true,
+                  multiple: false,
+                  title: "Chọn thư mục đích cho Smart Rule",
+                });
+                if (picked && typeof picked === "string") setRuleTargetDir(picked);
+              }}
+              className="cursor-pointer rounded-xl bg-slate-800 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700"
+            >
+              Chọn thư mục
+            </button>
+          </div>
+        )}
+
+        {(settings.smart_rules ?? []).length > 0 && (
+          <div className="mt-3 space-y-2">
+            {(settings.smart_rules ?? []).map((r) => (
+              <div
+                key={r.id}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-[#060911]/85 px-3.5 py-2.5 text-xs"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-semibold text-white">{r.name}</span>
+                    <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-cyan-300">
+                      {r.extension_filter || "*.*"}
+                    </span>
+                    {(r.min_size_mb !== null || r.max_size_mb !== null) && (
+                      <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300">
+                        {r.min_size_mb ?? 0}–{r.max_size_mb ?? "∞"} MB
+                      </span>
+                    )}
+                    <span className="rounded bg-cyan-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-cyan-200">
+                      {r.action === "skip"
+                        ? "Bỏ qua"
+                        : r.action === "route_dir"
+                          ? `Chuyển tới: ${r.target_dir}`
+                          : "Tự copy text"}
+                    </span>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <SwitchButton
+                    checked={r.enabled}
+                    disabled={saving}
+                    onChange={() => void toggleSmartRule(r.id)}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void removeSmartRule(r.id)}
+                    className="cursor-pointer rounded-lg p-1.5 text-slate-400 hover:bg-rose-500/20 hover:text-rose-300"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* Productivity & Experience Toggles */}
@@ -574,15 +953,42 @@ export function SettingsView({
           </button>
         </div>
 
-        <label className="mt-2.5 inline-flex cursor-pointer items-center gap-2 text-xs text-slate-300">
-          <input
-            type="checkbox"
-            checked={newSyncDeletes}
-            onChange={(e) => setNewSyncDeletes(e.target.checked)}
-            className="h-3.5 w-3.5 accent-[#00D4FF]"
-          />
-          Đồng bộ cả thao tác xóa tệp (tự động lưu bản sao <code className="font-mono text-cyan-300">.conflict</code> nếu cả 2 máy sửa trùng khi ngoại tuyến)
-        </label>
+        <div className="mt-2.5 flex flex-wrap items-center gap-3 text-xs text-slate-300">
+          <select
+            value={newSyncMode}
+            onChange={(e) =>
+              setNewSyncMode(e.target.value as "bidirectional" | "push_only" | "pull_only")
+            }
+            className="rounded-xl border border-slate-700/80 bg-[#060911] px-3 py-1.5 text-xs text-slate-100 focus:border-[#00D4FF] focus:outline-none"
+          >
+            <option value="bidirectional">2 chiều (Bidirectional)</option>
+            <option value="push_only">1 chiều: Chỉ đẩy đi (Push Only)</option>
+            <option value="pull_only">1 chiều: Chỉ nhận về (Pull Only)</option>
+          </select>
+          <label className="inline-flex items-center gap-1.5">
+            <span>Dừng nhận nếu trống &lt;</span>
+            <input
+              type="number"
+              min={0}
+              max={500}
+              value={newMinFreeGb}
+              onChange={(e) => setNewMinFreeGb(Number(e.target.value))}
+              className="w-16 rounded-lg border border-slate-700/80 bg-[#060911] px-2 py-1 text-center font-mono text-xs text-cyan-300 focus:border-[#00D4FF] focus:outline-none"
+            />
+            <span>GB</span>
+          </label>
+          <label className="inline-flex cursor-pointer items-center gap-2">
+            <input
+              type="checkbox"
+              checked={newSyncDeletes}
+              onChange={(e) => setNewSyncDeletes(e.target.checked)}
+              className="h-3.5 w-3.5 accent-[#00D4FF]"
+            />
+            Đồng bộ cả thao tác xóa tệp (tự động lưu bản sao{" "}
+            <code className="font-mono text-cyan-300">.conflict</code> nếu cả 2 máy sửa trùng khi
+            ngoại tuyến)
+          </label>
+        </div>
 
         {(settings.sync_pairs ?? []).length > 0 && (
           <div className="mt-3 space-y-2">
@@ -596,6 +1002,19 @@ export function SettingsView({
                     <span className="font-semibold text-white">{pair.peer_name}</span>
                     <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-cyan-300">
                       ID: {pair.id}
+                    </span>
+                    <select
+                      value={pair.sync_mode ?? "bidirectional"}
+                      disabled={saving}
+                      onChange={(e) => void updateSyncPairMode(pair.id, e.target.value)}
+                      className="rounded bg-slate-900 px-1.5 py-0.5 text-[10px] text-cyan-200 focus:outline-none"
+                    >
+                      <option value="bidirectional">2 chiều</option>
+                      <option value="push_only">Chỉ đẩy đi (Push)</option>
+                      <option value="pull_only">Chỉ nhận về (Pull)</option>
+                    </select>
+                    <span className="rounded bg-slate-900 px-1.5 py-0.5 text-[10px] text-slate-400">
+                      Min {pair.min_free_disk_gb ?? 2} GB
                     </span>
                     <label className="inline-flex cursor-pointer items-center gap-1 rounded bg-slate-900 px-1.5 py-0.5 text-[10px] text-slate-300 hover:text-cyan-200">
                       <input
@@ -670,19 +1089,23 @@ export function SettingsView({
                 const badgeStyle =
                   log.action === "conflict"
                     ? "bg-amber-500/20 text-amber-300"
-                    : log.action === "deleted"
-                      ? "bg-rose-500/20 text-rose-300"
-                      : log.action === "sent"
-                        ? "bg-blue-500/20 text-blue-300"
-                        : "bg-emerald-500/20 text-emerald-300";
+                    : log.action === "delta"
+                      ? "bg-cyan-500/20 text-cyan-200"
+                      : log.action === "deleted"
+                        ? "bg-rose-500/20 text-rose-300"
+                        : log.action === "sent"
+                          ? "bg-blue-500/20 text-blue-300"
+                          : "bg-emerald-500/20 text-emerald-300";
                 const badgeText =
                   log.action === "conflict"
                     ? "Xung đột"
-                    : log.action === "deleted"
-                      ? "Xóa"
-                      : log.action === "sent"
-                        ? "Gửi"
-                        : "Nhận";
+                    : log.action === "delta"
+                      ? "Delta"
+                      : log.action === "deleted"
+                        ? "Xóa"
+                        : log.action === "sent"
+                          ? "Gửi"
+                          : "Nhận";
                 return (
                   <div
                     key={`${log.timestamp}-${idx}`}
@@ -759,7 +1182,31 @@ export function SettingsView({
             <Activity className={`h-3.5 w-3.5 ${benchRunning ? "animate-pulse" : ""}`} />
             {benchRunning ? "Đang đo tốc độ..." : "Đo tốc độ LAN"}
           </button>
+
+          <button
+            type="button"
+            disabled={exportingDiag}
+            onClick={() => void handleExportDiag()}
+            title="Xuất báo cáo JSON ẩn danh (không chứa Room Passphrase, khóa riêng hay nội dung Clipboard)"
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-800/90 px-3.5 py-2 text-xs font-medium text-slate-200 transition hover:border-cyan-400/50 hover:text-cyan-200 disabled:opacity-40"
+          >
+            <FileDown className="h-3.5 w-3.5 text-[#00D4FF]" />
+            {exportingDiag ? "Đang xuất..." : "Xuất báo cáo ẩn danh"}
+          </button>
         </div>
+
+        {diagSavedPath && (
+          <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-[11px] text-emerald-200">
+            <span className="truncate font-mono">Đã xuất báo cáo chẩn đoán: {diagSavedPath}</span>
+            <button
+              type="button"
+              onClick={() => onOpenDownloadFolder(diagSavedPath)}
+              className="cursor-pointer font-semibold text-cyan-300 hover:underline"
+            >
+              Mở thư mục
+            </button>
+          </div>
+        )}
 
         {benchError && (
           <p className="mt-2 text-xs text-rose-400">Lỗi đo tốc độ: {benchError}</p>

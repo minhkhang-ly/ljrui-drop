@@ -53,12 +53,40 @@ export interface SyncPairConfig {
   enabled: boolean;
   ignore_patterns: string[];
   sync_deletes: boolean;
+  sync_mode: "bidirectional" | "push_only" | "pull_only" | string;
+  min_free_disk_gb: number;
+}
+
+export interface SmartRuleConfig {
+  id: string;
+  name: string;
+  enabled: boolean;
+  extension_filter: string;
+  min_size_mb: number | null;
+  max_size_mb: number | null;
+  action: "skip" | "route_dir" | "auto_copy_text" | string;
+  target_dir: string;
+}
+
+export interface ConfigProfile {
+  id: string;
+  name: string;
+  room_passphrase: string;
+  download_dir: string;
+  hot_drop_dir: string;
+  strict_tofu: boolean;
+  focus_mode: boolean;
+}
+
+export interface DiagnosticBundleReport {
+  saved_path: string;
+  json: string;
 }
 
 export interface SyncActivityLog {
   timestamp: number;
   pair_id: string;
-  action: "sent" | "received" | "deleted" | "conflict" | string;
+  action: "sent" | "received" | "deleted" | "conflict" | "delta" | string;
   rel_path: string;
   detail: string;
 }
@@ -203,6 +231,9 @@ export interface AppSettings {
   strict_tofu: boolean;
   sync_pairs: SyncPairConfig[];
   focus_mode: boolean;
+  smart_rules: SmartRuleConfig[];
+  config_profiles: ConfigProfile[];
+  active_profile_id: string | null;
 }
 
 export interface ClipboardNotice {
@@ -212,6 +243,7 @@ export interface ClipboardNotice {
   mime: string;
   preview: string;
   byte_len: number;
+  full_text?: string | null;
 }
 
 export interface QuickTextNotice {
@@ -294,6 +326,58 @@ export interface GithubUpdateProgress {
 export function extractFirstHttpUrl(text: string): string | null {
   const match = text.match(/https?:\/\/[^\s<>()]+/i);
   return match ? match[0] : null;
+}
+
+export interface SmartTextContext {
+  url: string | null;
+  otpOrToken: string | null;
+  shortCommand: string | null;
+  isCodeOrLong: boolean;
+  suggestedFilename: string;
+}
+
+const CLI_PREFIX_RE =
+  /^(?:\$\s*)?(?:git|npm|pnpm|yarn|npx|cargo|rustup|docker|kubectl|ssh|scp|curl|wget|winget|choco|pip|python|node|cd|powershell|pwsh)\s+/i;
+
+export function detectSmartTextContext(text: string): SmartTextContext {
+  const trimmed = text.trim();
+  const url = extractFirstHttpUrl(trimmed);
+  let otpOrToken: string | null = null;
+  if (!url && /^[A-Z0-9-]{4,10}$/i.test(trimmed) && /\d/.test(trimmed)) {
+    otpOrToken = trimmed;
+  } else if (!url) {
+    const otpPhrase = trimmed.match(/(?:otp|mã|code|pin|token)\s*[:#-]?\s*([A-Z0-9]{4,10})\b/i);
+    if (otpPhrase && /\d/.test(otpPhrase[1])) {
+      otpOrToken = otpPhrase[1];
+    }
+  }
+
+  const singleLine = !trimmed.includes("\n");
+  const shortCommand =
+    !url && singleLine && trimmed.length <= 140 && CLI_PREFIX_RE.test(trimmed)
+      ? trimmed.replace(/^\$\s*/, "")
+      : null;
+
+  const isCodeOrLong =
+    trimmed.includes("```") ||
+    trimmed.includes("\n") ||
+    trimmed.length >= 80 ||
+    /(=>|function\s+|const\s+|import\s+|class\s+|pub\s+fn\s+|def\s+|\{[\s\S]*\})/.test(trimmed);
+
+  let suggestedFilename = "note.txt";
+  if (/^\s*[\[{][\s\S]*[\]}]\s*$/.test(trimmed)) {
+    suggestedFilename = "snippet.json";
+  } else if (/\bpub\s+fn\b|\blet\s+mut\b/.test(trimmed)) {
+    suggestedFilename = "snippet.rs";
+  } else if (/\bdef\s+\w+\(|^\s*from\s+\w+\s+import\b/m.test(trimmed)) {
+    suggestedFilename = "snippet.py";
+  } else if (/\b(?:const|let|function|export|interface)\b|=>/.test(trimmed)) {
+    suggestedFilename = "snippet.ts";
+  } else if (isCodeOrLong) {
+    suggestedFilename = "snippet.code";
+  }
+
+  return { url, otpOrToken, shortCommand, isCodeOrLong, suggestedFilename };
 }
 
 export function formatBytes(bytes: number): string {

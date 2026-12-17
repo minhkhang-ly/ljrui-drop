@@ -311,4 +311,23 @@ impl PlatformProvider for UnixPlatform {
         let _ = fs::remove_file(&tmp_path);
         decode_png_to_rgba(&png_bytes)
     }
+
+    fn available_disk_bytes(&self, path: &Path) -> Option<u64> {
+        let target = if path.exists() {
+            path
+        } else {
+            path.parent()?
+        };
+        let out = Command::new("df")
+            .args(["-kP", &target.to_string_lossy()])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let line = text.lines().nth(1)?;
+        let kb: u64 = line.split_whitespace().nth(3)?.parse().ok()?;
+        Some(kb.saturating_mul(1024))
+    }
 }

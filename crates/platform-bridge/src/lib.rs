@@ -100,6 +100,7 @@ pub trait PlatformProvider: Send + Sync {
     fn ensure_firewall_rules(&self) -> Result<bool, PlatformError>;
     fn get_lan_link_info(&self) -> Option<LanLinkInfo>;
     fn capture_primary_screen_rgba(&self) -> Result<(u32, u32, Vec<u8>), PlatformError>;
+    fn available_disk_bytes(&self, path: &Path) -> Option<u64>;
 }
 
 /// Formats a 32-byte BLAKE3 hash into `LD-XXXX-XXXX-XXXX-XXXX` (uppercase hex).
