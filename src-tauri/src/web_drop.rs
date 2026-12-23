@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::fs::File as AsyncFile;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
@@ -951,7 +951,7 @@ where
                 }
             }
         }
-        ("GET", p) if p.starts_with("/download/") => {
+        ("GET", p) | ("HEAD", p) if p.starts_with("/download/") => {
             let idx_str = &p["/download/".len()..];
             let Ok(idx) = idx_str.parse::<usize>() else {
                 write_simple_response(&mut stream, "400 Bad Request", "text/plain", b"Invalid index")
@@ -964,7 +964,9 @@ where
                     .await?;
                 return Ok(());
             };
-            stream_file_download(&mut stream, &file_entry).await?;
+            let is_head = method == "HEAD";
+            let range_hdr = headers.get("range").map(|s| s.as_str());
+            stream_file_download(&mut stream, &file_entry, is_head, range_hdr).await?;
         }
         ("POST", "/share-target") => {
             let content_len: u64 = headers
@@ -1133,37 +1135,157 @@ where
     Ok(())
 }
 
-async fn stream_file_download<S>(stream: &mut S, entry: &WebDropFile) -> std::io::Result<()>
+fn build_content_disposition(name: &str) -> String {
+    let mut ascii_fallback = String::with_capacity(name.len());
+    for c in name.chars() {
+        if matches!(c, '"' | '\\' | '\r' | '\n') || c.is_control() {
+            continue;
+        }
+        ascii_fallback.push(if c.is_ascii() { c } else { '_' });
+    }
+    if ascii_fallback.is_empty() {
+        ascii_fallback.push_str("download");
+    }
+
+    let clean_utf8: String = name
+        .chars()
+        .filter(|c| !matches!(c, '\r' | '\n') && !c.is_control())
+        .collect();
+    let utf8_source = if clean_utf8.is_empty() {
+        "download"
+    } else {
+        clean_utf8.as_str()
+    };
+    let mut encoded = String::with_capacity(utf8_source.len());
+    for &b in utf8_source.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'~') {
+            encoded.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut encoded, "%{:02X}", b);
+        }
+    }
+
+    format!(
+        "attachment; filename=\"{}\"; filename*=UTF-8''{}",
+        ascii_fallback, encoded
+    )
+}
+
+/// Returns `None` if header is not a valid single byte-range (caller falls back to 200),
+/// `Some(Err(()))` if syntactically valid but unsatisfiable (416),
+/// `Some(Ok((start, end)))` for an inclusive byte range within `0..size`.
+fn parse_byte_range(range_hdr: &str, size: u64) -> Option<Result<(u64, u64), ()>> {
+    let trimmed = range_hdr.trim();
+    let prefix = trimmed.get(..6)?;
+    if !prefix.eq_ignore_ascii_case("bytes=") {
+        return None;
+    }
+    let spec = trimmed[6..].trim();
+    if spec.contains(',') {
+        return None;
+    }
+    let (start_s, end_s) = spec.split_once('-')?;
+    let start_s = start_s.trim();
+    let end_s = end_s.trim();
+
+    if start_s.is_empty() {
+        let suffix: u64 = end_s.parse().ok()?;
+        if suffix == 0 || size == 0 {
+            return Some(Err(()));
+        }
+        return Some(Ok((size.saturating_sub(suffix), size - 1)));
+    }
+
+    let start: u64 = start_s.parse().ok()?;
+    if end_s.is_empty() {
+        if start >= size {
+            return Some(Err(()));
+        }
+        return Some(Ok((start, size - 1)));
+    }
+
+    let end: u64 = end_s.parse().ok()?;
+    if start > end {
+        return None;
+    }
+    if start >= size {
+        return Some(Err(()));
+    }
+    Some(Ok((start, end.min(size - 1))))
+}
+
+async fn stream_file_download<S>(
+    stream: &mut S,
+    entry: &WebDropFile,
+    is_head: bool,
+    range_hdr: Option<&str>,
+) -> std::io::Result<()>
 where
     S: AsyncWrite + Unpin,
 {
     let mut file = match AsyncFile::open(&entry.path).await {
         Ok(f) => f,
         Err(_) => {
-            write_simple_response(stream, "404 Not Found", "text/plain", b"File unavailable")
-                .await?;
+            if is_head {
+                stream
+                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n")
+                    .await?;
+                stream.flush().await?;
+            } else {
+                write_simple_response(stream, "404 Not Found", "text/plain", b"File unavailable")
+                    .await?;
+            }
             return Ok(());
         }
     };
     let size = file.metadata().await?.len();
-    let safe_header_name: String = entry
-        .name
-        .chars()
-        .filter(|c| !matches!(c, '"' | '\r' | '\n' | '\\'))
-        .collect();
+    let disposition = build_content_disposition(&entry.name);
+
+    let (status_line, content_range_hdr, start, content_len) = match range_hdr.and_then(|h| parse_byte_range(h, size)) {
+        Some(Err(())) => {
+            let hdr = format!(
+                "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{}\r\nContent-Length: 0\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                size
+            );
+            stream.write_all(hdr.as_bytes()).await?;
+            stream.flush().await?;
+            return Ok(());
+        }
+        Some(Ok((s, e))) => (
+            "HTTP/1.1 206 Partial Content",
+            format!("Content-Range: bytes {}-{}/{}\r\n", s, e, size),
+            s,
+            e - s + 1,
+        ),
+        None => ("HTTP/1.1 200 OK", String::new(), 0, size),
+    };
+
     let header = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nContent-Disposition: attachment; filename=\"{}\"\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-        size, safe_header_name
+        "{}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n{}Accept-Ranges: bytes\r\nContent-Disposition: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        status_line, content_len, content_range_hdr, disposition
     );
     stream.write_all(header.as_bytes()).await?;
 
+    if is_head {
+        stream.flush().await?;
+        return Ok(());
+    }
+
+    if start > 0 {
+        file.seek(std::io::SeekFrom::Start(start)).await?;
+    }
+
+    let mut remaining = content_len;
     let mut buf = vec![0u8; STREAM_BUF_SIZE];
-    loop {
-        let n = file.read(&mut buf).await?;
+    while remaining > 0 {
+        let to_read = (remaining as usize).min(buf.len());
+        let n = file.read(&mut buf[..to_read]).await?;
         if n == 0 {
             break;
         }
         stream.write_all(&buf[..n]).await?;
+        remaining -= n as u64;
     }
     stream.flush().await?;
     Ok(())
@@ -1621,7 +1743,7 @@ fn render_mobile_page(token: &str, is_https: bool, expires_at: u64) -> String {
   .meta {{ font-size:11px; color:#94A3B8; margin-top:2px; font-variant-numeric:tabular-nums; }}
   .bar {{ height:6px; border-radius:99px; background:#1E293B; overflow:hidden; margin-top:8px; }}
   .fill {{ height:100%; width:0%; background:linear-gradient(90deg,#00D4FF,#2563EB); transition:width .1s; }}
-  .dl {{ border:0; padding:7px 12px; border-radius:9px; background:rgba(0,212,255,0.16); color:#67E8F9; font-size:12px; font-weight:600; flex-shrink:0; cursor:pointer; }}
+  .dl {{ border:0; padding:7px 12px; border-radius:9px; background:rgba(0,212,255,0.16); color:#67E8F9; font-size:12px; font-weight:600; flex-shrink:0; cursor:pointer; text-decoration:none; display:inline-flex; align-items:center; justify-content:center; }}
   textarea {{ width:100%; min-height:74px; border-radius:10px; border:1px solid rgba(148,163,184,0.2); background:#060911; color:#F1F5F9; padding:10px; font-size:13px; font-family:inherit; resize:vertical; }}
   .toggle {{ display:flex; align-items:center; justify-content:space-between; gap:10px; margin-top:10px; padding-top:10px; border-top:1px solid rgba(148,163,184,0.12); font-size:12px; color:#CBD5E1; }}
   .toggle input {{ width:18px; height:18px; accent-color:#00D4FF; cursor:pointer; }}
@@ -1840,6 +1962,10 @@ function uploadOne(file) {{
   }});
 }}
 
+const IS_IOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+  (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+const MAX_BLOB_DOWNLOAD_BYTES = 50 * 1024 * 1024; // 50 MB
+
 async function downloadWithProgress(f, btnEl, statusEl, fillEl, barEl) {{
   const url = `/download/${{f.index}}?token=${{encodeURIComponent(TOKEN)}}&bid=${{encodeURIComponent(BID)}}`;
   activeDownloads++;
@@ -1878,7 +2004,7 @@ async function downloadWithProgress(f, btnEl, statusEl, fillEl, barEl) {{
     document.body.appendChild(a);
     a.click();
     a.remove();
-    setTimeout(() => URL.revokeObjectURL(objUrl), 5000);
+    setTimeout(() => URL.revokeObjectURL(objUrl), 30000);
     fillEl.style.width = "100%";
     btnEl.textContent = "Đã tải";
   }} catch (err) {{
@@ -1934,18 +2060,34 @@ async function loadFiles() {{
       sz.textContent = fmt(f.size);
       info.appendChild(nm); info.appendChild(sz);
       leftWrap.appendChild(info);
-      const btn = document.createElement("button");
-      btn.className = "dl";
-      btn.textContent = "Tải về";
-      const bar = document.createElement("div");
-      bar.className = "bar";
-      bar.style.display = "none";
-      const fill = document.createElement("div");
-      fill.className = "fill";
-      bar.appendChild(fill);
-      btn.onclick = () => downloadWithProgress(f, btn, sz, fill, bar);
-      top.appendChild(leftWrap); top.appendChild(btn);
-      el.appendChild(top); el.appendChild(bar);
+      const dlUrl = `/download/${{f.index}}?token=${{encodeURIComponent(TOKEN)}}&bid=${{encodeURIComponent(BID)}}`;
+      top.appendChild(leftWrap);
+      if (IS_IOS || (Number(f.size || 0) > MAX_BLOB_DOWNLOAD_BYTES)) {{
+        const a = document.createElement("a");
+        a.className = "dl";
+        a.href = dlUrl;
+        a.download = f.name;
+        a.rel = "noopener";
+        a.textContent = "Tải về";
+        a.onclick = () => {{
+          sz.textContent = fmt(f.size) + " • Đang tải qua trình duyệt...";
+        }};
+        top.appendChild(a);
+        el.appendChild(top);
+      }} else {{
+        const btn = document.createElement("button");
+        btn.className = "dl";
+        btn.textContent = "Tải về";
+        const bar = document.createElement("div");
+        bar.className = "bar";
+        bar.style.display = "none";
+        const fill = document.createElement("div");
+        fill.className = "fill";
+        bar.appendChild(fill);
+        btn.onclick = () => downloadWithProgress(f, btn, sz, fill, bar);
+        top.appendChild(btn);
+        el.appendChild(top); el.appendChild(bar);
+      }}
       root.appendChild(el);
     }}
   }} catch {{
@@ -2530,6 +2672,110 @@ mod tests {
         let mut prev_resp = Vec::new();
         s.read_to_end(&mut prev_resp).await.unwrap();
         assert!(String::from_utf8_lossy(&prev_resp).contains("Content-Type: image/png"));
+
+        handle.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn web_drop_download_supports_head_range_and_utf8_filename() {
+        let dir = std::env::temp_dir().join(format!("ljruidrop_webdrop_range_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("tài liệu 1.mp4");
+        fs::write(&file_path, b"0123456789").unwrap();
+
+        let handle = start_web_drop_server(
+            "127.0.0.1".to_string(),
+            0,
+            false,
+            dir.join("data"),
+            dir.join("downloads"),
+            false,
+            vec![file_path.to_string_lossy().to_string()],
+            String::new(),
+            WEB_DROP_TTL_SECS,
+            Arc::new(|_, _| {}),
+            Arc::new(|_| {}),
+            Arc::new(|_| {}),
+            Arc::new(|| {}),
+        )
+        .await
+        .unwrap();
+
+        let port = handle.info.port;
+        let tok = handle.info.token.clone();
+
+        // Approve device first
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s.write_all(format!("GET /?token={} HTTP/1.1\r\nHost: localhost\r\n\r\n", tok).as_bytes())
+            .await
+            .unwrap();
+        let mut _dump = Vec::new();
+        s.read_to_end(&mut _dump).await.unwrap();
+        handle.set_device_approval("127.0.0.1", true);
+
+        // 1. HEAD /download/0 -> 200 OK, Content-Length: 10, UTF-8 Content-Disposition, empty body
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s.write_all(
+            format!("HEAD /download/0?token={} HTTP/1.1\r\nHost: localhost\r\n\r\n", tok)
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut head_resp = Vec::new();
+        s.read_to_end(&mut head_resp).await.unwrap();
+        let hdr_end = find_header_end(&head_resp).expect("header end");
+        let head_str = String::from_utf8_lossy(&head_resp[..hdr_end]);
+        assert!(head_str.starts_with("HTTP/1.1 200 OK"));
+        assert!(head_str.contains("Content-Length: 10"));
+        assert!(head_str.contains("Accept-Ranges: bytes"));
+        assert!(head_str.contains("filename*=UTF-8''t%C3%A0i%20li%E1%BB%87u%201.mp4"));
+        assert!(head_resp[hdr_end + 4..].is_empty());
+
+        // 2. GET /download/0 with Range: bytes=0-3 -> 206 Partial Content, 4 bytes
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s.write_all(
+            format!(
+                "GET /download/0?token={} HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-3\r\n\r\n",
+                tok
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut range_resp = Vec::new();
+        s.read_to_end(&mut range_resp).await.unwrap();
+        let hdr_end = find_header_end(&range_resp).expect("header end");
+        let hdr_str = String::from_utf8_lossy(&range_resp[..hdr_end]);
+        assert!(hdr_str.starts_with("HTTP/1.1 206 Partial Content"));
+        assert!(hdr_str.contains("Content-Range: bytes 0-3/10"));
+        assert!(hdr_str.contains("Content-Length: 4"));
+        assert_eq!(&range_resp[hdr_end + 4..], b"0123");
+
+        // 3. Suffix & open-ended ranges + 416 out-of-range
+        for (hdr_val, expected_status, expected_range, expected_body) in [
+            ("bytes=8-", "HTTP/1.1 206 Partial Content", "Content-Range: bytes 8-9/10", &b"89"[..]),
+            ("bytes=-3", "HTTP/1.1 206 Partial Content", "Content-Range: bytes 7-9/10", &b"789"[..]),
+            ("bytes=99-", "HTTP/1.1 416 Range Not Satisfiable", "Content-Range: bytes */10", &b""[..]),
+        ] {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            s.write_all(
+                format!(
+                    "GET /download/0?token={} HTTP/1.1\r\nHost: localhost\r\nRange: {}\r\n\r\n",
+                    tok, hdr_val
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            let mut resp = Vec::new();
+            s.read_to_end(&mut resp).await.unwrap();
+            let end = find_header_end(&resp).expect("header end");
+            let hdr = String::from_utf8_lossy(&resp[..end]);
+            assert!(hdr.starts_with(expected_status), "hdr: {hdr}");
+            assert!(hdr.contains(expected_range), "hdr: {hdr}");
+            assert_eq!(&resp[end + 4..], expected_body);
+        }
 
         handle.shutdown();
         let _ = fs::remove_dir_all(&dir);
